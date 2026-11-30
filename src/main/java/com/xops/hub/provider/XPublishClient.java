@@ -180,6 +180,12 @@ public class XPublishClient {
         return mediaId;
     }
 
+    public static long nextTweetPublishBudgetResetEpochMs(XPublishClient client) {
+        if (client == null || client.budgetGuard == null || client.properties == null) return 0L;
+        return UpstreamBudgetGuard.nextWindowResetEpochMs(
+                client.budgetGuard, client.resolveOfficialBaseUrl() + "/tweets", "x_tweet_create");
+    }
+
     public String createTweet(String userAccessToken, String text, List<String> mediaIds) {
         return createTweet(userAccessToken, text, mediaIds, null, null);
     }

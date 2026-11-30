@@ -3920,6 +3920,7 @@
             ? CSS.escape(sourceId)
             : String(sourceId).replace(/(["\\])/g, "\\$1");
         const toggle = row.querySelector(`[data-source-autorepost-toggle="${escSel}"]`);
+        const unlimitedToggle = row.querySelector(`[data-source-autorepost-unlimited-toggle="${escSel}"]`);
         const rewriteToggle = row.querySelector(`[data-source-autorewrite-toggle="${escSel}"]`);
         const modeEl = row.querySelector(`[data-source-autorepost-mode="${escSel}"]`);
         const scoreEl = row.querySelector(`[data-source-autorepost-score="${escSel}"]`);
@@ -3927,6 +3928,7 @@
         const hintEl = row.querySelector(`[data-source-autorepost-hint="${escSel}"]`);
         const payload = {};
         if (toggle) payload.autoRepostEnabled = Boolean(toggle.checked);
+        if (unlimitedToggle) payload.autoRepostUnlimited = Boolean(unlimitedToggle.checked);
         if (rewriteToggle) payload.autoRewriteEnabled = Boolean(rewriteToggle.checked);
         if (modeEl) payload.autoRepostTextMode = modeEl.value;
         if (scoreEl && scoreEl.value !== "") payload.autoRepostMinScore = Number(scoreEl.value);
@@ -4050,9 +4052,14 @@
 
     const REPOST_SAME_AUTHOR_COOLDOWN_MS = 16 * 60 * 60 * 1000;
     const REPOST_DIRECT_PASS_CATEGORIES = new Set(["MODEL_RELEASE", "FEATURE_UPDATE", "QUOTA_RESET"]);
+    const REPOST_UNLIMITED_NOTICE_CATEGORIES = new Set(["MODEL_RELEASE", "FEATURE_UPDATE", "QUOTA_RESET", "MAJOR_LAUNCH", "UPDATE_NOTICE", "BREAKING_NEWS"]);
 
     function isDirectPassRepostCategory(category) {
         return REPOST_DIRECT_PASS_CATEGORIES.has(String(category || "").trim().toUpperCase());
+    }
+
+    function isUnlimitedAutoRepostSource(sourceInfo = {}) {
+        return Boolean(sourceInfo?.autoRepostEnabled && sourceInfo?.autoRepostUnlimited);
     }
 
     function repostCategoryLabel(category) {
@@ -4121,6 +4128,19 @@
     }
 
     function resolveDualCdView(sourceInfo = {}) {
+        if (isUnlimitedAutoRepostSource(sourceInfo)) {
+            return {
+                globalActive: false,
+                globalJitter: 0,
+                globalRemMin: 0,
+                authorActive: false,
+                authorRemMin: 0,
+                authorRemHrs: 0,
+                anyActive: false,
+                unlimited: true,
+                reasonText: ""
+            };
+        }
         const cd = sourceInfo?.cooldown || repostPreviewState.cooldown || {};
         const gNode = cd.globalCd || {};
         const aNode = cd.authorCd || {};
@@ -4158,6 +4178,11 @@
             return;
         }
         const cd = resolveDualCdView(sourceInfo);
+        if (cd.unlimited) {
+            barEl.innerHTML = `<div class="repost-dual-cd-pills"><span class="assistant-state ok">无限制 · 豁免冷却与静默时段</span></div>`;
+            barEl.hidden = false;
+            return;
+        }
         const globalText = cd.globalActive ? `全局 CD · 余 ${cd.globalRemMin}m` : "全局 CD · 就绪";
         const globalTitle = `距上一条推文需间隔 1h+${cd.globalJitter}m`;
         const globalPill = `<span class="assistant-state ${cd.globalActive ? "running" : "ok"}" title="${escapeHtml(globalTitle)}">${escapeHtml(globalText)}</span>`;
@@ -4169,6 +4194,9 @@
 
     function recomputeTimeline16hWindow() {
         const items = repostPreviewState.items || [];
+        if (isUnlimitedAutoRepostSource(repostPreviewState.source || {})) {
+            return;
+        }
         const dualCd = resolveDualCdView(repostPreviewState.source || {});
         if (dualCd.globalActive) {
             for (const it of items) {
@@ -4286,14 +4314,20 @@
             const minScore = Number(sourceInfo.minScore || sourceInfo.autoRepostMinScore || 70);
             const isTpl = String(sourceInfo.textMode || sourceInfo.autoRepostTextMode || "AI").toUpperCase() === "TEMPLATE";
             const autoOn = Boolean(sourceInfo.autoRepostEnabled);
+            const unlimitedOn = isUnlimitedAutoRepostSource(sourceInfo);
             const rewriteOn = Boolean(sourceInfo.autoRewriteEnabled);
-            const modeText = autoOn && rewriteOn
-                ? "自动转推+洗稿"
-                : (autoOn ? "自动转推" : (rewriteOn ? "洗稿发送" : "仅预览"));
+            const modeText = unlimitedOn
+                ? (rewriteOn ? "无限制转推+洗稿" : "无限制转推")
+                : (autoOn && rewriteOn
+                    ? "自动转推+洗稿"
+                    : (autoOn ? "自动转推" : (rewriteOn ? "洗稿发送" : "仅预览")));
             if (repostPreviewState.filterMode === "REWRITE") {
                 const active = String(sourceInfo.status || "ACTIVE").toUpperCase() === "ACTIVE" && sourceInfo.enabled !== false;
                 ruleEl.className = `assistant-state ${active && rewriteOn ? "ok" : "muted"}`;
                 ruleEl.textContent = active && rewriteOn ? "洗稿发送已开启" : "仅手动洗稿";
+            } else if (unlimitedOn) {
+                ruleEl.className = "assistant-state ok";
+                ruleEl.textContent = `${modeText} · 发布/更新/重大通知${isTpl ? " · 固定文案" : ""}`;
             } else {
                 ruleEl.className = `assistant-state ${(autoOn || rewriteOn) ? "ok" : "muted"}`;
                 ruleEl.textContent = `${modeText} · 潜力≥${minScore}${isTpl ? " · 固定文案" : ""}`;
@@ -6128,6 +6162,7 @@
                     const gapCount = Array.isArray(source.gaps) ? source.gaps.length : 0;
                     const tier = [1, 5, 30].includes(Number(source.intervalMinutes)) ? Number(source.intervalMinutes) : 5;
                     const autoOn = source.autoRepostEnabled === true;
+                    const unlimitedOn = autoOn && source.autoRepostUnlimited === true;
                     const rewriteOn = source.autoRewriteEnabled === true;
                     const textMode = String(source.autoRepostTextMode || "AI").toUpperCase() === "TEMPLATE" ? "TEMPLATE" : "AI";
                     const minScore = Number.isFinite(Number(source.autoRepostMinScore)) ? Number(source.autoRepostMinScore) : 70;
@@ -6169,6 +6204,7 @@
                             <div class="assistant-source-controls">
                                 <button type="button" class="x-outline-pill sm" data-source-repost-preview="${esc(source.id)}" data-source-preview-mode="REWRITE">今日洗稿</button>
                                 <label class="assistant-setting-toggle is-inline"><input type="checkbox" data-source-autorepost-toggle="${esc(source.id)}"${autoOn ? " checked" : ""} /><span>自动转推</span></label>
+                                <label class="assistant-setting-toggle is-inline" title="按采集间隔准点检查新帖，解除冷却、静默时段与日上限，仅引用转发发布、版本更新与重大通知"><input type="checkbox" data-source-autorepost-unlimited-toggle="${esc(source.id)}"${unlimitedOn ? " checked" : ""} /><span>无限制</span></label>
                                 <label class="assistant-setting-toggle is-inline" title="找出该账号高流量纯文本内容进行学习与改写，共用全局时间锁间隔发送（不引用原帖）"><input type="checkbox" data-source-autorewrite-toggle="${esc(source.id)}"${rewriteOn ? " checked" : ""} /><span>洗稿发送</span></label>
                                 <select class="x-select assistant-tier-select" data-assistant-source-tier="${esc(source.id)}" aria-label="采集档位">
                                     <option value="1"${tier === 1 ? " selected" : ""}>1 分钟</option>
@@ -11574,10 +11610,41 @@
                 if (document.activeElement && $("assistantSourcesList")?.contains(document.activeElement)) {
                     document.activeElement.blur();
                 }
+                const payload = { autoRepostEnabled: enabled, autoRepostTextMode: nextMode };
+                if (!enabled) payload.autoRepostUnlimited = false;
                 const updated = await runAssistantMutation("source-autorepost",
                     `/sources/${encodeURIComponent(sourceId)}/config`,
-                    { autoRepostEnabled: enabled, autoRepostTextMode: nextMode });
+                    payload);
                 if (updated) showToast(enabled ? "已开启高热度自动引用转推" : "已关闭自动引用转推");
+                return;
+            }
+            const unlimitedToggle = event.target.closest("[data-source-autorepost-unlimited-toggle]");
+            if (unlimitedToggle) {
+                const sourceId = unlimitedToggle.dataset.sourceAutorepostUnlimitedToggle;
+                const enabled = Boolean(unlimitedToggle.checked);
+                const existing = (state.assistantDashboard?.sources || []).find((s) => s.id === sourceId) || {};
+                const tier = [1, 5, 30].includes(Number(existing.intervalMinutes)) ? Number(existing.intervalMinutes) : 5;
+                const nextMode = existing.autoRepostTextMode === "TEMPLATE" && !existing.autoRepostTemplate
+                    ? "AI" : (existing.autoRepostTextMode || "AI");
+                unlimitedToggle.disabled = true;
+                if (document.activeElement && $("assistantSourcesList")?.contains(document.activeElement)) {
+                    document.activeElement.blur();
+                }
+                const payload = enabled
+                    ? { autoRepostUnlimited: true, autoRepostEnabled: true, autoRepostTextMode: nextMode }
+                    : { autoRepostUnlimited: false };
+                const updated = await runAssistantMutation("source-autorepost-unlimited",
+                    `/sources/${encodeURIComponent(sourceId)}/config`,
+                    payload);
+                unlimitedToggle.disabled = false;
+                if (updated) {
+                    showToast(enabled
+                        ? `已开启无限制监听引用（每 ${updated.intervalMinutes || tier} 分钟检查发布/更新/重大通知）`
+                        : "已关闭无限制监听引用");
+                } else {
+                    const prev = (state.assistantDashboard?.sources || []).find((s) => s.id === sourceId);
+                    unlimitedToggle.checked = Boolean(prev?.autoRepostEnabled && prev?.autoRepostUnlimited);
+                }
                 return;
             }
             const rewriteToggle = event.target.closest("[data-source-autorewrite-toggle]");

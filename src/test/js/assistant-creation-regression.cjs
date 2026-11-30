@@ -290,12 +290,23 @@ assert.match(previewEls.assistantRewriteStatus.textContent, /尚无监听作者�
 assert.match(previewEls.assistantRewriteStatus.textContent, /今日洗稿.*手动/);
 previewCtx.renderAssistantMonitor({
     sources: [
-        { id: "src-openai", status: "ACTIVE", autoRewriteEnabled: true },
+        { id: "src-openai", status: "ACTIVE", autoRewriteEnabled: true, autoRepostEnabled: true, autoRepostUnlimited: true },
         { id: "s2", status: "PAUSED", autoRewriteEnabled: true },
         { id: "s3", status: "ACTIVE", autoRepostEnabled: true }
     ]
 });
 assert.match(previewEls.assistantRewriteStatus.textContent, /1 位监听作者已开启自动洗稿/);
+assert.match(previewEls.assistantSourcesList.innerHTML, /data-source-autorepost-unlimited-toggle="src-openai" checked/);
+assert.match(previewEls.assistantSourcesList.innerHTML, /data-source-autorepost-unlimited-toggle="s3"/);
+const collectedOverrides = previewCtx.collectSourceAutoRepostOverrides({
+    querySelector: (selector) => {
+        if (selector.includes("autorepost-toggle")) return { checked: true };
+        if (selector.includes("autorepost-unlimited-toggle")) return { checked: true };
+        return null;
+    }
+}, "src-openai");
+assert.strictEqual(collectedOverrides.autoRepostEnabled, true);
+assert.strictEqual(collectedOverrides.autoRepostUnlimited, true);
 
 previewCtx.__repostPreviewState.owner = { accountId: "42", username: "elidlicom", displayName: "Litany", avatarUrl: "/author-avatar.webp" };
 previewCtx.__repostPreviewState.source = {

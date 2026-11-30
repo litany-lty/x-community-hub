@@ -222,6 +222,76 @@ public class UpstreamBudgetGuard {
         return canAffordWithinFraction(rawUrl, category, 0.80, 1);
     }
 
+    public static long nextWindowResetEpochMs(UpstreamBudgetGuard guard, String rawUrl, String category) {
+        if (guard == null || guard.ledger == null) return 0L;
+        return guard.nextWindowResetEpochMs(rawUrl, category);
+    }
+
+    public long nextWindowResetEpochMs(String rawUrl, String category) {
+        try {
+            return nextWindowResetEpochMs(URI.create(rawUrl), category);
+        } catch (RuntimeException ex) {
+            return 0L;
+        }
+    }
+
+    public long nextWindowResetEpochMs(URI uri, String category) {
+        if (uri == null || uri.getHost() == null || uri.getUserInfo() != null
+                || (!"https".equalsIgnoreCase(uri.getScheme())
+                    && !("http".equalsIgnoreCase(uri.getScheme()) && isLocalLoopbackUri(uri)))) {
+            return 0L;
+        }
+        if (!knownCategory(category)) return 0L;
+        if (!enforceOnLocalMock && isLocalLoopbackUri(uri)) return 0L;
+        if (ledger == null) return 0L;
+        final long cost;
+        try {
+            cost = estimateMicros(uri, category, unpricedRequestMicros);
+        } catch (RuntimeException ex) {
+            return 0L;
+        }
+        if (hourlyBudget <= 0 || dailyBudget <= 0
+                || cost > hourlyMicros || cost > dailyMicros || cost > monthlyMicros) {
+            return Long.MAX_VALUE;
+        }
+        synchronized (FILE_LOCKS[Math.floorMod(ledger.hashCode(), FILE_LOCKS.length)]) {
+            try {
+                if (Files.isSymbolicLink(lockFile) || Files.isSymbolicLink(ledger)) {
+                    return 0L;
+                }
+                boolean lockInitialized = Files.exists(lockFile, LinkOption.NOFOLLOW_LINKS)
+                        && Files.isRegularFile(lockFile, LinkOption.NOFOLLOW_LINKS)
+                        && Files.size(lockFile) > 0;
+                if (!Files.exists(ledger, LinkOption.NOFOLLOW_LINKS)) {
+                    return 0L;
+                }
+                Instant now = clock.instant();
+                Usage usage = readUsage(lockInitialized).roll(now, zoneId);
+                current = usage;
+                ledgerLoaded = true;
+                ledgerHealthy = true;
+                long resetMs = 0L;
+                if (usage.hourCalls >= hourlyBudget || cost > hourlyMicros - usage.hourMicros) {
+                    long nextHourSec = Math.addExact(localHourStart(now, zoneId), 3600L);
+                    resetMs = Math.max(resetMs, Math.multiplyExact(nextHourSec, 1000L));
+                }
+                if (usage.dayCalls >= dailyBudget || cost > dailyMicros - usage.dayMicros) {
+                    long nextDayMs = LocalDate.ofInstant(now, zoneId).plusDays(1)
+                            .atStartOfDay(zoneId).toInstant().toEpochMilli();
+                    resetMs = Math.max(resetMs, nextDayMs);
+                }
+                if (cost > monthlyMicros - usage.monthMicros) {
+                    long nextMonthMs = LocalDate.ofInstant(now, zoneId).withDayOfMonth(1).plusMonths(1)
+                            .atStartOfDay(zoneId).toInstant().toEpochMilli();
+                    resetMs = Math.max(resetMs, nextMonthMs);
+                }
+                return resetMs;
+            } catch (IOException | RuntimeException ex) {
+                return 0L;
+            }
+        }
+    }
+
     private boolean canAffordWithinFraction(String rawUrl, String category, double maxUsageFraction, int requestCount) {
         final URI uri;
         try {

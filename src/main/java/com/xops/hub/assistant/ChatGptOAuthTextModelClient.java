@@ -443,6 +443,8 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
         return extractJsonObjectString(raw, oauthBridge);
     }
 
+    private static final ObjectMapper JSON_EXTRACT_MAPPER = new ObjectMapper();
+
     static String extractJsonObjectString(String raw, PiAgentViralJudge bridge) {
         if (raw == null || raw.isBlank()) return "";
         String cleaned = stripBomAndCodeFence(raw);
@@ -452,7 +454,54 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
                 return parsed.toString();
             }
         }
+        String balanced = extractBalancedJsonObject(cleaned);
+        if (!balanced.isBlank()) {
+            return balanced;
+        }
         return cleaned;
+    }
+
+    private static String extractBalancedJsonObject(String text) {
+        if (text == null || text.isBlank()) return "";
+        try {
+            JsonNode direct = JSON_EXTRACT_MAPPER.readTree(text);
+            if (direct != null && direct.isObject()) return direct.toString();
+        } catch (Exception ignored) { }
+        int len = text.length();
+        for (int start = text.indexOf('{'); start >= 0 && start < len; start = text.indexOf('{', start + 1)) {
+            int depth = 0;
+            boolean inString = false;
+            boolean escaped = false;
+            for (int i = start; i < len; i++) {
+                char ch = text.charAt(i);
+                if (inString) {
+                    if (escaped) {
+                        escaped = false;
+                    } else if (ch == '\\') {
+                        escaped = true;
+                    } else if (ch == '"') {
+                        inString = false;
+                    }
+                    continue;
+                }
+                if (ch == '"') {
+                    inString = true;
+                } else if (ch == '{') {
+                    depth++;
+                } else if (ch == '}') {
+                    depth--;
+                    if (depth == 0) {
+                        String candidate = text.substring(start, i + 1);
+                        try {
+                            JsonNode parsed = JSON_EXTRACT_MAPPER.readTree(candidate);
+                            if (parsed != null && parsed.isObject()) return parsed.toString();
+                        } catch (Exception ignored) { }
+                        break;
+                    }
+                }
+            }
+        }
+        return "";
     }
 
     private static String stripBomAndCodeFence(String raw) {

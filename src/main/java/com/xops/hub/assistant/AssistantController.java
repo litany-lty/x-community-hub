@@ -514,7 +514,11 @@ public final class AssistantController {
     }
     @PostMapping("/sources/{id}/config")
     public Object updateSourceConfig(@PathVariable String id, @RequestBody ObjectNode body) {
-        return sources.updateConfig(id, body);
+        ObjectNode updated = sources.updateConfig(id, body);
+        if (autoRepostService != null) {
+            autoRepostService.clearPreviewCache();
+        }
+        return updated;
     }
 
     @PostMapping("/sources/{sourceKey}/timeline")

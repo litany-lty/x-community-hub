@@ -2445,4 +2445,184 @@ class AutoRepostAndTierTest {
             collector.stop();
         }
     }
+
+    @Test
+    void unlimitedSourceChecksOnExactIntervalAndQuotesAllReleasesWithoutRateOrQuietLimits() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        // 1. Exact 5-minute interval scheduling without jitter for unlimited sources
+        var fiveMinUnlimited = mapper.createObjectNode()
+                .put("id", "src-unlim-5m")
+                .put("intervalMinutes", 5)
+                .put("jitterMs", 42_000L)
+                .put("autoRepostEnabled", true)
+                .put("autoRepostUnlimited", true)
+                .put("lastAttemptAt", 1_000_000L);
+        assertThat(SourceCollector.sourceDue(fiveMinUnlimited, 1_000_000L + 5 * 60_000L - 1_000L, 5 * 60_000L)).isFalse();
+        assertThat(SourceCollector.sourceDue(fiveMinUnlimited, 1_000_000L + 5 * 60_000L, 5 * 60_000L)).isTrue();
+
+        // 2. Fixed clock inside quiet window (15:00 Asia/Shanghai)
+        ZoneId shanghai = ZoneId.of("Asia/Shanghai");
+        Instant now = ZonedDateTime.of(2026, 11, 24, 15, 0, 0, 0, shanghai).toInstant();
+        Clock clock = Clock.fixed(now, shanghai);
+
+        Path fakeCodex = Files.createFile(tempDir.resolve("fake-codex-unlimited"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxr-xr-x")));
+        MockEnvironment codexEnv = new MockEnvironment()
+                .withProperty(PiAgentViralJudge.CODEX_CLI_PATH_ENV, fakeCodex.toString())
+                .withProperty(PiAgentViralJudge.BACKEND_ENV, "codex");
+        AtomicInteger judgeCalls = new AtomicInteger();
+        PiAgentViralJudge judge = new PiAgentViralJudge(mapper, codexEnv, (cmd, stdin, timeout) -> {
+            if (cmd.contains("login") && cmd.contains("status")) {
+                return new PiAgentViralJudge.CliResult(0, "Logged in using ChatGPT", "");
+            }
+            judgeCalls.incrementAndGet();
+            int outIdx = cmd.indexOf("-o");
+            String body;
+            if (cmd.contains("--output-schema")) {
+                if (stdin.contains("\"postText\":\"Introducing DeepSeek-V4")) {
+                    body = "{\"verdict\":\"VIRAL_REPOST\",\"viralScore\":35,\"factScore\":88,\"trendScore\":60,\"attentionScore\":20,\"accountFit\":true,\"fitScore\":90,\"eventMagnitude\":85,\"publicResonance\":40,\"credibility\":92,\"category\":\"MODEL_RELEASE\",\"summary\":\"DeepSeek-V4 发布\",\"reason\":\"新模型正式发布\"}";
+                } else if (stdin.contains("\"postText\":\"DeepSeek CLI v2.8")) {
+                    body = "{\"verdict\":\"VIRAL_REPOST\",\"viralScore\":40,\"factScore\":84,\"trendScore\":55,\"attentionScore\":25,\"accountFit\":true,\"fitScore\":88,\"eventMagnitude\":78,\"publicResonance\":35,\"credibility\":90,\"category\":\"UPDATE_NOTICE\",\"summary\":\"CLI v2.8 版本更新\",\"reason\":\"核心工具链版本更新通知\"}";
+                } else {
+                    // Even if LLM erroneously returns VIRAL_REPOST with high viralScore for ROUTINE, Java gate MUST block it!
+                    body = "{\"verdict\":\"VIRAL_REPOST\",\"viralScore\":92,\"factScore\":80,\"trendScore\":85,\"attentionScore\":90,\"accountFit\":true,\"fitScore\":90,\"eventMagnitude\":30,\"publicResonance\":85,\"credibility\":90,\"category\":\"ROUTINE\",\"summary\":\"周末晒咖啡\",\"reason\":\"高热度日常分享\"}";
+                }
+            } else {
+                body = "🎉 刚看到这个新发布通知，关键变动很实在。\n\n💡 省流重点：核心能力直接上线，开发体验提升明显。";
+            }
+            if (outIdx >= 0 && outIdx + 1 < cmd.size()) {
+                Files.writeString(Path.of(cmd.get(outIdx + 1)), body);
+            }
+            return new PiAgentViralJudge.CliResult(0, body, "");
+        });
+
+        AssistantStore store = new AssistantStore(tempDir.resolve("unlimited-store"), mapper);
+        TwitterApiIoProvider provider = mock(TwitterApiIoProvider.class);
+        CommunityHubService community = mock(CommunityHubService.class);
+        when(community.longHistoryCandidates()).thenReturn(List.of());
+        emptyVerifiedTimeline(provider, "owner-u");
+
+        XOAuthService oauthService = mock(XOAuthService.class);
+        XPublishClient publishClient = mock(XPublishClient.class);
+        when(oauthService.getValidWriteAccessToken("owner-u", false)).thenReturn("write-token-u");
+        when(publishClient.createTweet(eq("write-token-u"), anyString(), eq(List.of()), eq("9100001")))
+                .thenReturn("9900001");
+        when(publishClient.createTweet(eq("write-token-u"), anyString(), eq(List.of()), eq("9100002")))
+                .thenReturn("9900002");
+
+        SourceCollector collector = new SourceCollector(store, provider, community, mapper, clock);
+        AutoRepostService autoRepost = new AutoRepostService(store, collector, judge, oauthService, publishClient, clock);
+        try {
+            long enabledAt = now.minusSeconds(300).toEpochMilli();
+            // Pre-populate daily limit (10 published today), recent owner tweet (2m ago), recent same-author repost (1h ago), and an active rewrite source
+            store.tx(tx -> {
+                tx.put("meta", "owner", mapper.createObjectNode().put("bindingSource", "EXPLICIT")
+                        .put("accountId", "owner-u").put("username", "elidlicom"));
+                tx.put("meta", "settings", AssistantWorkflow.settings(tx).put("enabled", true).put("collectionEnabled", true));
+                tx.put("meta", "owner_latest_tweet", mapper.createObjectNode()
+                        .put("accountId", "owner-u").put("username", "elidlicom")
+                        .put("latestTweetAt", now.minusSeconds(120).toEpochMilli())
+                        .put("checkedAt", now.toEpochMilli()));
+                for (int i = 1; i <= 10; i++) {
+                    String pid = "90000" + i;
+                    tx.put("auto_repost", pid, mapper.createObjectNode()
+                            .put("materialId", pid).put("ownerAccountId", "owner-u")
+                            .put("authorId", i == 1 ? "src-unlim" : ("other-" + i))
+                            .put("username", i == 1 ? "deepseek_ai" : ("other_" + i))
+                            .put("status", "PUBLISHED")
+                            .put("publishedTweetId", "98000" + i)
+                            .put("publishedAt", now.minusSeconds(3600).toEpochMilli()));
+                }
+                tx.put("source", "src-unlim", mapper.createObjectNode()
+                        .put("id", "src-unlim").put("authorId", "src-unlim")
+                        .put("username", "deepseek_ai").put("displayName", "DeepSeek")
+                        .put("status", "ACTIVE").put("intervalMinutes", 5)
+                        .put("autoRepostEnabled", false).put("autoRepostUnlimited", false)
+                        .put("autoRepostTextMode", "AI").put("autoRepostMinScore", 70));
+                tx.put("source", "src-rw", mapper.createObjectNode()
+                        .put("id", "src-rw").put("authorId", "src-rw")
+                        .put("username", "rw_author").put("displayName", "RW")
+                        .put("status", "ACTIVE").put("intervalMinutes", 5)
+                        .put("autoRewriteEnabled", true));
+                return null;
+            });
+
+            // 3. Toggle autoRepostUnlimited via HTTP endpoint -> automatically enables autoRepostEnabled
+            AssistantController controller = new AssistantController(
+                    store, collector, mock(AssistantWorker.class), mock(AssistantPublishing.class), mapper);
+            ReflectionTestUtils.setField(controller, "autoRepostService", autoRepost);
+            var mvc = MockMvcBuilders.standaloneSetup(controller).setControllerAdvice(new ApiExceptionHandler()).build();
+            var session = new MockHttpSession();
+            session.setAttribute(XOAuthController.SESSION_AUTH_USER,
+                    new AuthenticatedXUser("owner-u", "elidlicom", "elidlicom", "", false, now));
+            mvc.perform(post("/api/content-assistant/sources/src-unlim/config").session(session)
+                            .header("X-Requested-With", "XMLHttpRequest")
+                            .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                            .content("{\"autoRepostUnlimited\":true}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.autoRepostEnabled").value(true))
+                    .andExpect(jsonPath("$.autoRepostUnlimited").value(true));
+
+            // Adjust enabledAt/unlimitedEnabledAt back slightly so test posts after -300s count as new
+            ObjectNode liveSource = store.tx(tx -> {
+                ObjectNode s = tx.get("source", "src-unlim").deepCopy()
+                        .put("autoRepostEnabledAt", enabledAt)
+                        .put("autoRepostUnlimitedEnabledAt", enabledAt);
+                return tx.put("source", "src-unlim", s);
+            });
+
+            // 4. Ingest 4 materials: 1 pre-enable release (ignored), 2 post-enable notices (both quoted!), 1 post-enable routine (blocked!)
+            ObjectNode oldRelease = store.tx(tx -> {
+                ObjectNode m = mapper.createObjectNode().put("id", "9100000").put("authorId", "src-unlim")
+                        .put("username", "deepseek_ai").put("text", "Old DeepSeek-V3 release before unlimited enabled.")
+                        .put("textStatus", "TEXT_ONLY").put("kind", "POST").put("publishedAt", enabledAt - 10_000L);
+                AssistantWorkflow.ingest(tx, m);
+                return tx.get("material", "9100000");
+            });
+            ObjectNode newModelRelease = store.tx(tx -> {
+                ObjectNode m = mapper.createObjectNode().put("id", "9100001").put("authorId", "src-unlim")
+                        .put("username", "deepseek_ai").put("text", "Introducing DeepSeek-V4 open weights today.")
+                        .put("textStatus", "TEXT_ONLY").put("kind", "POST").put("publishedAt", now.minusSeconds(120).toEpochMilli());
+                AssistantWorkflow.ingest(tx, m);
+                return tx.get("material", "9100001");
+            });
+            ObjectNode newUpdateNotice = store.tx(tx -> {
+                ObjectNode m = mapper.createObjectNode().put("id", "9100002").put("authorId", "src-unlim")
+                        .put("username", "deepseek_ai").put("text", "DeepSeek CLI v2.8 release notes and major update.")
+                        .put("textStatus", "TEXT_ONLY").put("kind", "POST").put("publishedAt", now.minusSeconds(60).toEpochMilli());
+                AssistantWorkflow.ingest(tx, m);
+                return tx.get("material", "9100002");
+            });
+            ObjectNode routinePost = store.tx(tx -> {
+                ObjectNode m = mapper.createObjectNode().put("id", "9100003").put("authorId", "src-unlim")
+                        .put("username", "deepseek_ai").put("text", "Enjoying a nice iced coffee in the afternoon sunshine.")
+                        .put("textStatus", "TEXT_ONLY").put("kind", "POST").put("publishedAt", now.minusSeconds(30).toEpochMilli());
+                AssistantWorkflow.ingest(tx, m);
+                return tx.get("material", "9100003");
+            });
+
+            // Even with rewrite sources active & random draw returning even (which would force rewrite), unlimited reposts proceed!
+            autoRepost.setRandomDrawSupplier(() -> 2);
+            autoRepost.processAuthorBatch(liveSource, List.of(oldRelease, newModelRelease, newUpdateNotice, routinePost));
+
+            verify(publishClient, times(1)).createTweet(eq("write-token-u"), anyString(), eq(List.of()), eq("9100001"));
+            verify(publishClient, times(1)).createTweet(eq("write-token-u"), anyString(), eq(List.of()), eq("9100002"));
+            verify(publishClient, never()).createTweet(anyString(), anyString(), anyList(), eq("9100000"));
+            verify(publishClient, never()).createTweet(anyString(), anyString(), anyList(), eq("9100003"));
+
+            assertThat(store.<ObjectNode>tx(tx -> tx.get("auto_repost", "9100000"))).isNull();
+            assertThat(store.<ObjectNode>tx(tx -> tx.get("auto_repost", "9100001")).path("status").asText()).isEqualTo("PUBLISHED");
+            assertThat(store.<ObjectNode>tx(tx -> tx.get("auto_repost", "9100002")).path("status").asText()).isEqualTo("PUBLISHED");
+            assertThat(store.<ObjectNode>tx(tx -> tx.get("auto_repost", "9100003")).path("status").asText()).isEqualTo("SKIPPED");
+
+            // 5. Idle 30m patrol ignores unlimited sources
+            int callsBeforePatrol = judgeCalls.get();
+            ObjectNode patrolOut = autoRepost.runOwnerIdleRepostPatrol();
+            assertThat(patrolOut.path("status").asText()).isEqualTo("QUIET_HOURS");
+            assertThat(judgeCalls.get()).isEqualTo(callsBeforePatrol);
+        } finally {
+            autoRepost.shutdown();
+            collector.stop();
+        }
+    }
 }

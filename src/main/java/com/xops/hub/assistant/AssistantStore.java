@@ -199,6 +199,11 @@ public class AssistantStore {
                     """);
             s.execute("CREATE INDEX IF NOT EXISTS rewrite_final_text ON revisions(trim(json_extract(data,'$.rewrittenText'))) WHERE kind='auto_rewrite'");
             s.execute("CREATE INDEX IF NOT EXISTS rewrite_preview_text ON revisions(json_extract(data,'$.textDigest')) WHERE kind='rewrite_preview'");
+            s.execute("""
+                    CREATE INDEX IF NOT EXISTS history_quoted_id
+                    ON revisions(json_extract(data,'$.authorId'), json_extract(data,'$.quotedId'))
+                    WHERE kind='history_material' AND coalesce(json_extract(data,'$.quotedId'),'')<>''
+                    """);
             // Repair retained originals that an earlier collector left behind an updated window copy.
             c.setAutoCommit(false);
             try {
@@ -729,6 +734,149 @@ public class AssistantStore {
                 ORDER BY (json_extract(data,'$.status')='PUBLISHED') DESC LIMIT 1
                 """, kind, kind, ownerId, ownerId, excludeRecordId, kind, excludeRecordId, ownJob, ownJob, materialId, originalId, materialId, originalId,
                     materialId, materialId, originalId, topicId, includePublished));
+        }
+
+        private static final java.util.regex.Pattern HISTORY_STATUS_URL_ID_PATTERN = java.util.regex.Pattern.compile(
+                "(?i)(?:https?://)?(?:www\\.)?(?:x\\.com|twitter\\.com)/[^/\\s\"'<>]+/status/([0-9]{2,20})(?![0-9])");
+
+        static Set<String> referencedStatusIdsInHistoryPost(ObjectNode row) {
+            if (row == null) return Set.of();
+            String ownId = row.path("id").asText("").strip();
+            Set<String> out = new LinkedHashSet<>();
+            String qid = row.path("quotedId").asText("").strip();
+            if (qid.matches("[0-9]{2,20}") && !qid.equals(ownId)) {
+                out.add(qid);
+            }
+            String scanText = row.path("text").asText("") + " " + row.path("links").toString();
+            var m = HISTORY_STATUS_URL_ID_PATTERN.matcher(scanText);
+            while (m.find()) {
+                String ref = m.group(1);
+                if (ref != null && !ref.equals(ownId)) out.add(ref);
+            }
+            return out;
+        }
+
+        void recordRecentOwnerQuotedTargets(String ownerId, Map<String, String> targetToOwnerTweetId, long observedAtMs) {
+            if (ownerId == null || ownerId.isBlank() || targetToOwnerTweetId == null || targetToOwnerTweetId.isEmpty()) return;
+            ObjectNode binding = ownerBinding();
+            if (binding == null || !ownerId.equals(binding.path("accountId").asText(""))) return;
+            ObjectNode prev = get("meta", "owner_recent_quotes");
+            LinkedHashMap<String, String> merged = new LinkedHashMap<>();
+            for (var entry : targetToOwnerTweetId.entrySet()) {
+                String k = entry.getKey() == null ? "" : entry.getKey().strip();
+                String v = entry.getValue() == null ? "" : entry.getValue().strip();
+                if (k.matches("[0-9]{2,20}") && !k.equals(v)) {
+                    merged.put(k, v.isBlank() ? "live" : v);
+                }
+            }
+            if (prev != null && ownerId.equals(prev.path("accountId").asText("")) && prev.path("targets").isObject()) {
+                var prevTargets = (ObjectNode) prev.path("targets");
+                prevTargets.fields().forEachRemaining(e -> {
+                    if (merged.size() < 120 && e.getKey().matches("[0-9]{2,20}")) {
+                        merged.putIfAbsent(e.getKey(), e.getValue().asText("live"));
+                    }
+                });
+            }
+            ObjectNode targetsNode = object();
+            int kept = 0;
+            for (var entry : merged.entrySet()) {
+                if (kept++ >= 120) break;
+                targetsNode.put(entry.getKey(), entry.getValue());
+            }
+            if (prev != null && ownerId.equals(prev.path("accountId").asText(""))
+                    && targetsNode.equals(prev.path("targets"))) {
+                return;
+            }
+            put("meta", "owner_recent_quotes", object()
+                    .put("accountId", ownerId)
+                    .put("updatedAtMs", observedAtMs)
+                    .set("targets", targetsNode));
+        }
+
+        ObjectNode ownerTimelineQuoteConflict(Collection<String> targetTweetIds) {
+            if (targetTweetIds == null || targetTweetIds.isEmpty()) return null;
+            ObjectNode binding = ownerBinding();
+            if (binding == null) return null;
+            String ownerId = binding.path("accountId").asText("").strip();
+            if (ownerId.isBlank()) return null;
+
+            List<String> validTargets = targetTweetIds.stream()
+                    .filter(Objects::nonNull)
+                    .map(String::strip)
+                    .filter(t -> t.matches("[0-9]{2,20}"))
+                    .distinct()
+                    .toList();
+            if (validTargets.isEmpty()) return null;
+
+            ObjectNode recentLive = get("meta", "owner_recent_quotes");
+            if (recentLive != null && ownerId.equals(recentLive.path("accountId").asText(""))
+                    && recentLive.path("targets").isObject()) {
+                ObjectNode targets = (ObjectNode) recentLive.path("targets");
+                for (String target : validTargets) {
+                    if (targets.hasNonNull(target)) {
+                        return object()
+                                .put("status", "PUBLISHED")
+                                .put("source", "OWNER_LIVE_TIMELINE")
+                                .put("ownerAccountId", ownerId)
+                                .put("publishedTweetId", targets.path(target).asText(""))
+                                .put("quotedTweetId", target);
+                    }
+                }
+            }
+
+            for (String target : validTargets) {
+                ObjectNode direct = first(query("""
+                        SELECT r.data FROM heads h JOIN revisions r USING(kind,id,ver)
+                        WHERE h.kind='history_material'
+                          AND json_extract(r.data,'$.authorId')=?
+                          AND coalesce(json_extract(r.data,'$.kind'),'POST')<>'REPLY'
+                          AND json_extract(r.data,'$.quotedId')=?
+                        LIMIT 1
+                        """, ownerId, target));
+                if (direct != null && !target.equals(direct.path("id").asText("").strip())) {
+                    return object()
+                            .put("status", "PUBLISHED")
+                            .put("source", "OWNER_HISTORY_TIMELINE")
+                            .put("ownerAccountId", ownerId)
+                            .put("publishedTweetId", direct.path("id").asText(""))
+                            .put("quotedTweetId", target);
+                }
+
+                List<ObjectNode> urlCandidates = query("""
+                        SELECT r.data FROM heads h JOIN revisions r USING(kind,id,ver)
+                        WHERE h.kind='history_material'
+                          AND json_extract(r.data,'$.authorId')=?
+                          AND coalesce(json_extract(r.data,'$.kind'),'POST')<>'REPLY'
+                          AND instr(r.data, '/status/' || ?) > 0
+                        LIMIT 10
+                        """, ownerId, target);
+                for (ObjectNode row : urlCandidates) {
+                    if (referencedStatusIdsInHistoryPost(row).contains(target)) {
+                        return object()
+                                .put("status", "PUBLISHED")
+                                .put("source", "OWNER_HISTORY_URL_QUOTE")
+                                .put("ownerAccountId", ownerId)
+                                .put("publishedTweetId", row.path("id").asText(""))
+                                .put("quotedTweetId", target);
+                    }
+                }
+            }
+            return null;
+        }
+
+        List<ObjectNode> recentOwnerHistoryQuotes(long sinceMs) {
+            ObjectNode binding = ownerBinding();
+            if (binding == null) return List.of();
+            String ownerId = binding.path("accountId").asText("").strip();
+            if (ownerId.isBlank()) return List.of();
+            return query("""
+                    SELECT r.data FROM heads h JOIN revisions r USING(kind,id,ver)
+                    WHERE h.kind='history_material'
+                      AND json_extract(r.data,'$.authorId')=?
+                      AND json_extract(r.data,'$.kind')='QUOTE'
+                      AND coalesce(json_extract(r.data,'$.publishedAt'),0)>=?
+                    ORDER BY json_extract(r.data,'$.publishedAt') DESC LIMIT 200
+                    """, ownerId, sinceMs);
         }
 
         void requireNoPendingQuoteOrRewrite(String materialId, String originalId, String topicId) {

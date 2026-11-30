@@ -297,8 +297,14 @@ public final class FxTwitterClient {
     }
 
     boolean isSearchCircuitOpen() {
+        return searchCircuitRemainingMs() > 0L;
+    }
+
+    long searchCircuitRemainingMs() {
         long until = searchDisabledUntilEpochMs;
-        return until > 0L && System.currentTimeMillis() < until;
+        if (until <= 0L) return 0L;
+        long rem = until - System.currentTimeMillis();
+        return Math.max(0L, rem);
     }
 
     /** Re-opens free /search circuit when an explicit new active sync is triggered so transient outages never lock out permanently. */

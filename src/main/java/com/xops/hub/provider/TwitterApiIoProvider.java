@@ -319,6 +319,10 @@ public class TwitterApiIoProvider {
         return fxTwitterClient.isSearchCircuitOpen();
     }
 
+    public long freeSearchCircuitRemainingMs() {
+        return fxTwitterClient.searchCircuitRemainingMs();
+    }
+
     public boolean canReadInboundForFree(String cursor) {
         String baseUrl = trimTrailingSlash(properties.getTwitterapiIoBaseUrl());
         String safeCursor = cursor == null ? "" : cursor.trim();
@@ -658,9 +662,14 @@ public class TwitterApiIoProvider {
             boolean pureFree
     ) {
         Instant effectiveDeadline = deadline != null ? deadline : Instant.now().plusSeconds(SNAPSHOT_SOFT_DEADLINE_SECONDS);
-        if (!pureFree && !canReadInboundForFree(cursor) && isPageReadBudgetExhausted()) {
-            budgetGuard.requireAffordable(trimTrailingSlash(properties.getTwitterapiIoBaseUrl())
-                    + "/twitter/user/mentions?userName=probe", "twitterapi_io_read");
+        if (!pureFree && !canReadInboundForFree(cursor)) {
+            if (PaidCapabilityGate.isCurrentCallerForbidden() && properties.isFxtwitterEnabled() && fxTwitterClient.isSearchCircuitOpen()) {
+                throw new XDataProviderException(503, "免费公开搜索暂不可用，已保留当前进度，待恢复后自动续采");
+            }
+            if (isPageReadBudgetExhausted()) {
+                budgetGuard.requireAffordable(trimTrailingSlash(properties.getTwitterapiIoBaseUrl())
+                        + "/twitter/user/mentions?userName=probe", "twitterapi_io_read");
+            }
         }
         XUserSummary target = resolvePublicAuthor(username, effectiveDeadline, pureFree);
         requireSameAccountId(target, expectedAuthorId);
@@ -1243,16 +1252,19 @@ public class TwitterApiIoProvider {
                 AtomicBoolean metricsDegraded = new AtomicBoolean(false);
                 CompletableFuture<HeadGraphStage> headStageF = profileF.thenCompose(freshProfile -> {
                     requireSameAccountId(freshProfile, boundId);
-                    long graphAgeMinutes = existing.hasGraph()
-                            ? Duration.between(Instant.ofEpochSecond(existing.graphFetchedAt()), syncTo).toMinutes()
+                    long graphAgeSeconds = existing.hasGraph()
+                            ? Math.max(0L, Duration.between(Instant.ofEpochSecond(existing.graphFetchedAt()), syncTo).getSeconds())
                             : Long.MAX_VALUE;
-                    long graphAgeHours = graphAgeMinutes / 60L;
+                    long graphAgeMinutes = graphAgeSeconds == Long.MAX_VALUE ? Long.MAX_VALUE : graphAgeSeconds / 60L;
+                    long graphAgeHours = graphAgeMinutes == Long.MAX_VALUE ? Long.MAX_VALUE : graphAgeMinutes / 60L;
+                    boolean needsFreshGraphForRelations = pendingRelationshipChecks(existing) > 0 && graphAgeSeconds >= 300L;
                     boolean baseGraphValid = existing.hasGraph()
                             && !existing.graphRefreshFailed()
                             && graphAgeHours < (lightweightDailyOnly ? 24 : 6);
                     boolean recentLightGraph = lightweightDailyOnly
                             && existing.hasGraph()
                             && !existing.graphRefreshFailed()
+                            && !needsFreshGraphForRelations
                             && graphAgeMinutes >= 0
                             && graphAgeMinutes < 60;
                     boolean reuseFg = (baseGraphValid
@@ -1664,6 +1676,12 @@ public class TwitterApiIoProvider {
         Instant now = Instant.now();
         if (store == null || !store.hasGraph() || store.graphRefreshFailed()
                 || now.getEpochSecond() - store.graphFetchedAt() >= 300) {
+            if (store != null && store.hasGraph() && !store.graphRefreshFailed()
+                    && !budgetGuard.canAfford(trimTrailingSlash(properties.getTwitterapiIoBaseUrl())
+                            + "/twitter/user/followers?userName=" + URLEncoder.encode(username, StandardCharsets.UTF_8)
+                            + "&pageSize=200", "twitterapi_io_read")) {
+                throw new XDataProviderException(429, UpstreamBudgetGuard.BUDGET_REACHED_MESSAGE);
+            }
             throw new XDataProviderException(409, "关注图谱已过期或不可用，请在缓存间隔结束后刷新数据，再继续核验关系");
         }
         List<XUserSummary> pending = pendingRelationshipPeers(store);
@@ -2651,6 +2669,13 @@ public class TwitterApiIoProvider {
                                 });
                     });
         }
+        if (isFreeOnlySearchBlockedByCircuit(url, apiKey)) {
+            if (capturedError != null) {
+                capturedError.set(new XDataProviderException(503, "公开数据搜索暂不可用（退避保护中）"));
+            }
+            degraded.set(true);
+            return CompletableFuture.completedFuture(null);
+        }
         return getPaidJsonOnceBeforeAsync(url, apiKey, pacer, deadline, degraded,
                 requestTimeoutMs, finishBeforeDeadline, requestStarted, read, capturedError);
     }
@@ -2897,6 +2922,9 @@ public class TwitterApiIoProvider {
                 return attemptGetJsonAsync(withoutFreeCursor(url), apiKey, pacer, isLocalMockBaseUrl(), 0, deadline, diagnostic);
             });
         }
+        if (isFreeOnlySearchBlockedByCircuit(url, apiKey)) {
+            return CompletableFuture.failedFuture(new XDataProviderException(503, "公开数据搜索暂不可用（退避保护中）"));
+        }
         return attemptGetJsonAsync(url, apiKey, pacer, isLocalMockBaseUrl(), 0, deadline, diagnostic);
     }
 
@@ -2974,6 +3002,17 @@ public class TwitterApiIoProvider {
     private boolean mustUseFreeOnly(String url, String apiKey) {
         return apiKey == null || apiKey.isBlank() || PaidCapabilityGate.isCurrentCallerForbidden()
                 || (isPureFreeEndpoint(url) && !PaidCapabilityGate.isCurrentCallerPrivileged());
+    }
+
+    private boolean isFreeOnlySearchBlockedByCircuit(String url, String apiKey) {
+        if (!properties.isFxtwitterEnabled() || !fxTwitterClient.isSearchCircuitOpen()) return false;
+        if (!mustUseFreeOnly(url, apiKey)) return false;
+        try {
+            String path = URI.create(url).getPath();
+            return path.endsWith("/twitter/user/mentions") || path.endsWith("/twitter/tweet/advanced_search");
+        } catch (RuntimeException ex) {
+            return false;
+        }
     }
 
     /**

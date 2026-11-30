@@ -50,9 +50,19 @@ public class PiAgentViralJudge {
             "MODEL_RELEASE", "FEATURE_UPDATE", "QUOTA_RESET"
     );
 
+    public static final java.util.Set<String> UNLIMITED_NOTICE_CATEGORIES = java.util.Set.of(
+            "MODEL_RELEASE", "FEATURE_UPDATE", "QUOTA_RESET",
+            "MAJOR_LAUNCH", "UPDATE_NOTICE", "BREAKING_NEWS"
+    );
+
     public static boolean isDirectPassCategory(String category) {
         if (category == null || category.isBlank()) return false;
         return DIRECT_PASS_CATEGORIES.contains(category.strip().toUpperCase(Locale.ROOT));
+    }
+
+    public static boolean isUnlimitedNoticeCategory(String category) {
+        if (category == null || category.isBlank()) return false;
+        return UNLIMITED_NOTICE_CATEGORIES.contains(category.strip().toUpperCase(Locale.ROOT));
     }
 
     private static final String OUTPUT_SCHEMA_JSON = """
@@ -124,11 +134,11 @@ public class PiAgentViralJudge {
 
             【结论与理由要求】
             - 满足【规则零：三类高优直通（MODEL_RELEASE / FEATURE_UPDATE / QUOTA_RESET）】，或常规类别同时满足「有火的可能性」与「契合当前账号」时，verdict 输出 "VIRAL_REPOST"；否则输出 "SKIP"。
-            - category 严格精准归入：MODEL_RELEASE（模型发布）、FEATURE_UPDATE（功能迭代更新）、QUOTA_RESET（额度重置）、BREAKING_NEWS（重大新闻）、KEY_PERSONNEL、MAJOR_LAUNCH、INDUSTRY_SHIFT 或 ROUTINE。
+            - category 严格精准归入：MODEL_RELEASE（模型发布）、FEATURE_UPDATE（功能迭代更新）、QUOTA_RESET（额度重置）、UPDATE_NOTICE（版本更新通知）、BREAKING_NEWS（重大新闻）、KEY_PERSONNEL、MAJOR_LAUNCH、INDUSTRY_SHIFT 或 ROUTINE。
             - reason 用 45 字内直白说明命中哪类直通或基于「事实 / 当前热门 / 被关注度 / 账号契合」的具体结论。
 
             只输出一个合法 JSON 对象，不要使用 Markdown 代码块，字段严格如下：
-            {"verdict":"VIRAL_REPOST或SKIP","viralScore":0到100整数,"factScore":0到100整数,"trendScore":0到100整数,"attentionScore":0到100整数,"accountFit":true或false,"fitScore":0到100整数,"eventMagnitude":0到100整数,"publicResonance":0到100整数,"credibility":0到100整数,"category":"MODEL_RELEASE|FEATURE_UPDATE|QUOTA_RESET|BREAKING_NEWS|KEY_PERSONNEL|MAJOR_LAUNCH|INDUSTRY_SHIFT|ROUTINE","summary":"22字内事件概括","reason":"45字内中文判定理由"}
+            {"verdict":"VIRAL_REPOST或SKIP","viralScore":0到100整数,"factScore":0到100整数,"trendScore":0到100整数,"attentionScore":0到100整数,"accountFit":true或false,"fitScore":0到100整数,"eventMagnitude":0到100整数,"publicResonance":0到100整数,"credibility":0到100整数,"category":"MODEL_RELEASE|FEATURE_UPDATE|QUOTA_RESET|UPDATE_NOTICE|BREAKING_NEWS|KEY_PERSONNEL|MAJOR_LAUNCH|INDUSTRY_SHIFT|ROUTINE","summary":"22字内事件概括","reason":"45字内中文判定理由"}
             """;
 
     private static final String BATCH_OUTPUT_SCHEMA_JSON = """
@@ -271,8 +281,44 @@ public class PiAgentViralJudge {
             String generationProvider,
             String generationModel,
             String authorBio,
-            List<String> ownerRecentStances
+            List<String> ownerRecentStances,
+            boolean unlimitedAnnouncementOnly
     ) {
+        public EvaluationInput(
+                String authorUsername,
+                String authorDisplayName,
+                boolean authorVerified,
+                String postText,
+                String quotedText,
+                String articleText,
+                long ageMinutes,
+                Long views,
+                Long likes,
+                Long reposts,
+                Long replies,
+                int minScore,
+                String ruleHint,
+                String ownerStyleProfile,
+                String ownerPreferences,
+                boolean generateComment,
+                ObjectNode factualEvidence,
+                ObjectNode currentHotContext,
+                ObjectNode attentionEvidence,
+                boolean forceWriteComment,
+                String postPolishPrompt,
+                boolean onlyDirectPassAllowed,
+                String generationProvider,
+                String generationModel,
+                String authorBio,
+                List<String> ownerRecentStances
+        ) {
+            this(authorUsername, authorDisplayName, authorVerified, postText, quotedText, articleText,
+                    ageMinutes, views, likes, reposts, replies, minScore, ruleHint,
+                    ownerStyleProfile, ownerPreferences, generateComment,
+                    factualEvidence, currentHotContext, attentionEvidence,
+                    forceWriteComment, postPolishPrompt, onlyDirectPassAllowed,
+                    generationProvider, generationModel, authorBio, ownerRecentStances, false);
+        }
         public EvaluationInput(
                 String authorUsername,
                 String authorDisplayName,
@@ -1062,11 +1108,15 @@ public class PiAgentViralJudge {
         int effectiveMin = Math.max(50, Math.min(99, input.minScore()));
         boolean directPass = isDirectPassCategory(category)
                 && accountFit && fitScore >= 65 && credibility >= 55 && factScore >= 50;
+        boolean unlimitedNoticePass = isUnlimitedNoticeCategory(category)
+                && accountFit && fitScore >= 65 && credibility >= 55 && factScore >= 50;
         boolean viralPass = directPass || (viralScore >= effectiveMin && factScore >= 55 && credibility >= 60);
         boolean fitPass = accountFit && (directPass ? fitScore >= 65 : fitScore >= 68);
-        boolean pass = input.onlyDirectPassAllowed()
-                ? directPass
-                : (directPass || ("VIRAL_REPOST".equals(verdict) && viralPass && fitPass));
+        boolean pass = input.unlimitedAnnouncementOnly()
+                ? unlimitedNoticePass
+                : (input.onlyDirectPassAllowed()
+                        ? directPass
+                        : (directPass || ("VIRAL_REPOST".equals(verdict) && viralPass && fitPass)));
 
         String comment = "";
         if (input.generateComment() && (pass || input.forceWriteComment())) {
@@ -1077,7 +1127,8 @@ public class PiAgentViralJudge {
                     input.minScore(), input.ruleHint(), input.ownerStyleProfile(), input.ownerPreferences(),
                     input.generateComment(), input.factualEvidence(), input.currentHotContext(), input.attentionEvidence(),
                     input.forceWriteComment(), input.postPolishPrompt(), input.onlyDirectPassAllowed(),
-                    quoteTarget.provider(), quoteTarget.model(), input.authorBio(), input.ownerRecentStances()
+                    quoteTarget.provider(), quoteTarget.model(), input.authorBio(), input.ownerRecentStances(),
+                    input.unlimitedAnnouncementOnly()
             );
             boolean briefFlash = OwnerQuoteStyleDistiller.isBriefFlashPost(
                     resolvedInput.postText(), resolvedInput.quotedText(), resolvedInput.articleText());
@@ -1158,8 +1209,32 @@ public class PiAgentViralJudge {
             String generationProvider,
             String generationModel,
             String authorBio,
-            List<String> ownerRecentStances
+            List<String> ownerRecentStances,
+            boolean unlimitedAnnouncementOnly
     ) {
+        public AccountBatchInput(
+                String authorUsername,
+                String authorDisplayName,
+                boolean authorVerified,
+                int minScore,
+                String ruleHint,
+                String ownerStyleProfile,
+                String ownerPreferences,
+                boolean generateComment,
+                ObjectNode currentHotContext,
+                String postPolishPrompt,
+                List<BatchCandidateItem> candidates,
+                boolean onlyDirectPassAllowed,
+                String generationProvider,
+                String generationModel,
+                String authorBio,
+                List<String> ownerRecentStances
+        ) {
+            this(authorUsername, authorDisplayName, authorVerified, minScore, ruleHint,
+                    ownerStyleProfile, ownerPreferences, generateComment, currentHotContext,
+                    postPolishPrompt, candidates, onlyDirectPassAllowed,
+                    generationProvider, generationModel, authorBio, ownerRecentStances, false);
+        }
         public AccountBatchInput(
                 String authorUsername,
                 String authorDisplayName,
@@ -1255,7 +1330,8 @@ public class PiAgentViralJudge {
                     batchInput.generationProvider(),
                     batchInput.generationModel(),
                     batchInput.authorBio(),
-                    batchInput.ownerRecentStances()
+                    batchInput.ownerRecentStances(),
+                    batchInput.unlimitedAnnouncementOnly()
             ));
             String selected = single.shouldRepost() ? c.materialId() : "";
             return new AccountBatchJudgment(selected, java.util.Map.of(c.materialId(), single));
@@ -1340,17 +1416,24 @@ public class PiAgentViralJudge {
                     : (fitScore >= 68);
             boolean directPass = isDirectPassCategory(category)
                     && accountFit && fitScore >= 65 && credibility >= 55 && factScore >= 50;
-            boolean viralPass = directPass || (viralScore >= effectiveMin && factScore >= 55 && credibility >= 60);
-            boolean fitPass = accountFit && (directPass ? fitScore >= 65 : fitScore >= 68);
-            boolean qualifies = batchInput.onlyDirectPassAllowed()
-                    ? directPass
-                    : (directPass || (viralPass && fitPass));
-            boolean rawVerdictPass = batchInput.onlyDirectPassAllowed()
-                    ? directPass
-                    : (directPass || ("VIRAL_REPOST".equals(verdict) && qualifies));
+            boolean unlimitedNoticePass = isUnlimitedNoticeCategory(category)
+                    && accountFit && fitScore >= 65 && credibility >= 55 && factScore >= 50;
+            boolean effectiveDirectPass = batchInput.unlimitedAnnouncementOnly() ? unlimitedNoticePass : directPass;
+            boolean viralPass = effectiveDirectPass || (viralScore >= effectiveMin && factScore >= 55 && credibility >= 60);
+            boolean fitPass = accountFit && (effectiveDirectPass ? fitScore >= 65 : fitScore >= 68);
+            boolean qualifies = batchInput.unlimitedAnnouncementOnly()
+                    ? unlimitedNoticePass
+                    : (batchInput.onlyDirectPassAllowed()
+                            ? directPass
+                            : (directPass || (viralPass && fitPass)));
+            boolean rawVerdictPass = batchInput.unlimitedAnnouncementOnly()
+                    ? unlimitedNoticePass
+                    : (batchInput.onlyDirectPassAllowed()
+                            ? directPass
+                            : (directPass || ("VIRAL_REPOST".equals(verdict) && qualifies)));
             parsedRows.add(new ParsedRow(
                     cand,
-                    directPass,
+                    effectiveDirectPass,
                     rawVerdictPass,
                     qualifies,
                     viralScore,
@@ -1422,7 +1505,8 @@ public class PiAgentViralJudge {
                     quoteTarget.provider(),
                     quoteTarget.model(),
                     batchInput.authorBio(),
-                    batchInput.ownerRecentStances()
+                    batchInput.ownerRecentStances(),
+                    batchInput.unlimitedAnnouncementOnly()
             );
             boolean briefFlash = OwnerQuoteStyleDistiller.isBriefFlashPost(
                     writerInput.postText(), writerInput.quotedText(), writerInput.articleText());
@@ -1469,9 +1553,11 @@ public class PiAgentViralJudge {
         java.util.Map<String, ViralJudgment> results = new java.util.LinkedHashMap<>();
         for (ParsedRow r : parsedRows) {
             boolean isWinner = !winnerId.isBlank() && winnerId.equals(r.candidate().materialId());
-            boolean itemShouldRepost = isWinner || r.directPass();
+            boolean itemShouldRepost = batchInput.unlimitedAnnouncementOnly()
+                    ? r.directPass()
+                    : (isWinner || r.directPass());
             String reason = r.reason();
-            if (!isWinner && !r.directPass() && r.contentQualifies() && !winnerId.isBlank()) {
+            if (!batchInput.unlimitedAnnouncementOnly() && !isWinner && !r.directPass() && r.contentQualifies() && !winnerId.isBlank()) {
                 reason = reason.isBlank()
                         ? "同账号单次判定已优选另一条更强推文（16h账号CD仅转1条）"
                         : "同批已优选更强推文（" + reason + "）";
@@ -1580,6 +1666,9 @@ public class PiAgentViralJudge {
                 .put("authorVerified", batchInput.authorVerified())
                 .put("minViralScoreRequired", batchInput.minScore())
                 .put("authorCooldownOnlyDirectPass", batchInput.onlyDirectPassAllowed());
+        if (batchInput.unlimitedAnnouncementOnly()) {
+            payload.put("unlimitedAnnouncementOnly", true);
+        }
         if (batchInput.currentHotContext() != null) payload.set("currentHotContext", batchInput.currentHotContext());
         if (!batchInput.ruleHint().isBlank()) payload.put("customFocusHint", batchInput.ruleHint());
         if (!batchInput.ownerPreferences().isBlank()) {
@@ -1602,6 +1691,9 @@ public class PiAgentViralJudge {
             if (c.replies() != null) metrics.put("replies", c.replies());
             if (c.factualEvidence() != null) item.set("factualEvidence", c.factualEvidence());
             if (c.attentionEvidence() != null) item.set("attentionEvidence", c.attentionEvidence());
+        }
+        if (batchInput.unlimitedAnnouncementOnly()) {
+            return "当前为无限制监听模式：请逐条判定该监听作者的近期候选推文是否属于「发布（MODEL_RELEASE / MAJOR_LAUNCH）、版本更新（FEATURE_UPDATE / UPDATE_NOTICE）、重大通知（QUOTA_RESET / BREAKING_NEWS）」且真实可信并契合当前账号，符合条件项均标记 verdict = \"VIRAL_REPOST\" 并将最重要一条填入 selectedMaterialId；普通日常动态或非重大消息一律标记 \"SKIP\"，只返回客观判定 JSON：\n" + payload;
         }
         return "请对该监听作者的近期候选推文做单次合并判定（挑出至多 1 条满足走热潜力且契合当前账号的最优推文填入 selectedMaterialId），只返回客观判定 JSON：\n" + payload;
     }
@@ -2046,6 +2138,9 @@ public class PiAgentViralJudge {
                 .put("authorVerified", input.authorVerified())
                 .put("ageMinutes", Math.max(0, input.ageMinutes()))
                 .put("minViralScoreRequired", input.minScore());
+        if (input.unlimitedAnnouncementOnly()) {
+            payload.put("unlimitedAnnouncementOnly", true);
+        }
         if (!input.postText().isBlank()) payload.put("postText", truncate(input.postText(), 3000));
         if (!input.quotedText().isBlank()) payload.put("quotedText", truncate(input.quotedText(), 1500));
         if (!input.articleText().isBlank()) payload.put("articleText", truncate(input.articleText(), 3500));
@@ -2061,6 +2156,9 @@ public class PiAgentViralJudge {
         if (!input.ownerPreferences().isBlank()) payload.put("ownerPreferences", truncate(input.ownerPreferences(), 400));
         if (input.ownerPreferences().isBlank()) {
             payload.put("defaultAccountPositioning", "聚焦 AI 模型与工程落地、Agent 工作流、科技商业拐点、独立产品与高密度技术洞察；排斥娱乐八卦、无信息量鸡汤寒暄与低质营销。");
+        }
+        if (input.unlimitedAnnouncementOnly()) {
+            return "当前为无限制监听模式：仅当该推文真实可信（credibility >= 55 且 factScore >= 50）、契合领域（accountFit = true 且 fitScore >= 65）且明确属于「发布（MODEL_RELEASE / MAJOR_LAUNCH）、版本更新（FEATURE_UPDATE / UPDATE_NOTICE）、重大通知（QUOTA_RESET / BREAKING_NEWS）」之一时输出 verdict = \"VIRAL_REPOST\"；普通日常动态、观点评论、非重大消息一律输出 \"SKIP\"，只返回客观判定 JSON：\n" + payload;
         }
         return "请根据「事实依据、当前热门、被关注度」判断该推文是否有火的可能性，并评估是否契合当前账号（两者同时满足即输出 VIRAL_REPOST），只返回客观判定 JSON：\n" + payload;
     }

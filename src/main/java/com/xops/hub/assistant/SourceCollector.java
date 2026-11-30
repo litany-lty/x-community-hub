@@ -138,6 +138,20 @@ public class SourceCollector {
         return Math.max(50, Math.min(99, raw));
     }
 
+    public static boolean isUnlimitedAutoRepost(ObjectNode source) {
+        return source != null
+                && source.path("autoRepostEnabled").asBoolean(false)
+                && source.path("autoRepostUnlimited").asBoolean(false);
+    }
+
+    public static long resolveUnlimitedCutoffMs(ObjectNode source) {
+        if (source == null) return 0L;
+        return Math.max(
+                source.path("autoRepostEnabledAt").asLong(0L),
+                source.path("autoRepostUnlimitedEnabledAt").asLong(0L)
+        );
+    }
+
     public List<ObjectNode> list() {
         long now = clock.millis();
         return store.tx(tx -> {
@@ -157,6 +171,7 @@ public class SourceCollector {
                                 .put("verified", copy.path("verified").asBoolean(false))
                                 .put("followersCount", copy.path("followersCount").asLong(0))
                                 .put("autoRepostEnabled", copy.path("autoRepostEnabled").asBoolean(false))
+                                .put("autoRepostUnlimited", copy.path("autoRepostUnlimited").asBoolean(false))
                                 .put("autoRewriteEnabled", copy.path("autoRewriteEnabled").asBoolean(false))
                                 .put("autoRepostTextMode", copy.path("autoRepostTextMode").asText("AI"))
                                 .put("autoRepostTemplate", copy.path("autoRepostTemplate").asText(""))
@@ -225,6 +240,19 @@ public class SourceCollector {
                 .toList();
     }
 
+    private static final java.util.regex.Pattern TIMELINE_STATUS_URL_ID_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)(?:https?://)?(?:www\\.)?(?:x\\.com|twitter\\.com)/[^/\\s\"'<>]+/status/([0-9]{2,20})(?![0-9])");
+
+    private void recordObservedOwnerQuotesIfNeeded(boolean owner, String accountId, java.util.Map<String, String> targetToOwnerTweetId) {
+        if (!owner || accountId == null || accountId.isBlank() || targetToOwnerTweetId.isEmpty()) return;
+        try {
+            store.tx(tx -> {
+                tx.recordRecentOwnerQuotedTargets(accountId, targetToOwnerTweetId, clock.millis());
+                return null;
+            });
+        } catch (RuntimeException ignored) { }
+    }
+
     /**
      * Checks the latest non-reply tweet publish timestamp (epoch ms) on X for the given account
      * (used by the 30-minute @elidlicom idle quote-repost patrol).
@@ -239,6 +267,7 @@ public class SourceCollector {
         Instant deadline = clock.instant().plusSeconds(25);
         boolean owner = store.isOwner(safeAccountId);
         Set<String> seen = new HashSet<>();
+        java.util.Map<String, String> recentOwnerQuotes = new java.util.LinkedHashMap<>();
         String cursor = "";
         long latest = 0L;
         for (int pages = 0; pages < 5 && clock.instant().isBefore(deadline); pages++) {
@@ -251,6 +280,23 @@ public class SourceCollector {
             boolean hasTimelinePost = false;
             for (TextPost post : page.posts()) {
                 if (post == null || post.kind() == null || !safeAccountId.equals(post.authorId())) return -1L;
+                if (owner && post.kind() != TweetKind.REPLY) {
+                    String ownTweetId = post.id() == null ? "" : post.id().strip();
+                    String qid = post.quotedId() == null ? "" : post.quotedId().strip();
+                    if (qid.matches("[0-9]{2,20}") && !qid.equals(ownTweetId)) {
+                        recentOwnerQuotes.putIfAbsent(qid, ownTweetId);
+                    }
+                    String txt = post.text();
+                    if (txt != null && !txt.isBlank()) {
+                        var m = TIMELINE_STATUS_URL_ID_PATTERN.matcher(txt);
+                        while (m.find()) {
+                            String refId = m.group(1);
+                            if (refId != null && !refId.equals(ownTweetId)) {
+                                recentOwnerQuotes.putIfAbsent(refId, ownTweetId);
+                            }
+                        }
+                    }
+                }
                 if (post.selfThreadReply() || post.kind() == TweetKind.REPLY || post.kind() == TweetKind.RETWEET) continue;
                 if (post.publishedAt() == null) return -1L;
                 long ts = post.publishedAt().toEpochMilli();
@@ -258,10 +304,16 @@ public class SourceCollector {
                 latest = Math.max(latest, ts);
                 if (!post.pinned()) hasTimelinePost = true;
             }
-            if (page.exhausted()) return latest;
+            if (page.exhausted()) {
+                recordObservedOwnerQuotesIfNeeded(owner, safeAccountId, recentOwnerQuotes);
+                return latest;
+            }
             cursor = page.nextCursor();
             if (cursor == null || cursor.isBlank() || seen.contains(cursor)) break;
-            if (hasTimelinePost) return latest;
+            if (hasTimelinePost) {
+                recordObservedOwnerQuotesIfNeeded(owner, safeAccountId, recentOwnerQuotes);
+                return latest;
+            }
         }
         return -1L;
     }
@@ -506,6 +558,7 @@ public class SourceCollector {
                     .put("lastSuccessAt", 0).put("lastCompleteAt", 0)
                     .put("error", "");
             if (!source.has("autoRepostEnabled")) source.put("autoRepostEnabled", false);
+            if (!source.has("autoRepostUnlimited")) source.put("autoRepostUnlimited", false);
             if (!source.has("autoRewriteEnabled")) source.put("autoRewriteEnabled", false);
             if (!source.has("autoRepostTextMode")) source.put("autoRepostTextMode", "AI");
             if (!source.has("autoRepostTemplate")) source.put("autoRepostTemplate", "");
@@ -540,6 +593,29 @@ public class SourceCollector {
                 next.put("autoRepostEnabled", enabled);
                 if (enabled && !wasEnabled) {
                     next.put("autoRepostEnabledAt", now);
+                }
+                if (!enabled && (!body.has("autoRepostUnlimited") || !body.path("autoRepostUnlimited").asBoolean(false))) {
+                    next.put("autoRepostUnlimited", false);
+                }
+            }
+            if (body.has("autoRepostUnlimited")) {
+                if (!body.path("autoRepostUnlimited").isBoolean()) {
+                    throw new IllegalArgumentException("autoRepostUnlimited 必须是布尔值");
+                }
+                boolean unlimited = body.path("autoRepostUnlimited").asBoolean();
+                boolean wasUnlimited = current.path("autoRepostUnlimited").asBoolean(false);
+                next.put("autoRepostUnlimited", unlimited);
+                if (unlimited) {
+                    if (!wasUnlimited) {
+                        next.put("autoRepostUnlimitedEnabledAt", now);
+                    }
+                    if ((!body.has("autoRepostEnabled") || body.path("autoRepostEnabled").asBoolean(true))
+                            && !next.path("autoRepostEnabled").asBoolean(false)) {
+                        next.put("autoRepostEnabled", true);
+                        if (!current.path("autoRepostEnabled").asBoolean(false) && !next.has("autoRepostEnabledAt")) {
+                            next.put("autoRepostEnabledAt", now);
+                        }
+                    }
                 }
             }
             if (body.has("autoRewriteEnabled")) {
@@ -767,7 +843,8 @@ public class SourceCollector {
             List<ObjectNode> dueSources = store.tx(tx -> tx.all("source").stream()
                     .filter(s -> "ACTIVE".equals(s.path("status").asText()))
                     .filter(s -> sourceDue(s, now, resolveTierMinutes(s, defaultMinutes) * 60_000L, freeTimelineAvailable))
-                    .sorted(Comparator.comparingInt((ObjectNode s) -> resolveTierMinutes(s, defaultMinutes))
+                    .sorted(Comparator.comparing((ObjectNode s) -> !isUnlimitedAutoRepost(s))
+                            .thenComparingInt(s -> resolveTierMinutes(s, defaultMinutes))
                             .thenComparingLong(s -> s.path("lastAttemptAt").asLong(0)))
                     .limit(MAX_SOURCES_PER_TICK)
                     .map(ObjectNode::deepCopy).toList());
@@ -847,7 +924,7 @@ public class SourceCollector {
             return now - lastAttempt >= 5_000L;
         }
         long configuredJitter = source.path("jitterMs").asLong(sourceJitterMs(source.path("id").asText("")));
-        long jitter = intervalMs <= 60_000L
+        long jitter = (intervalMs <= 60_000L || isUnlimitedAutoRepost(source))
                 ? 0L
                 : Math.min(Math.max(0L, configuredJitter), Math.min(MAX_JITTER_MS, intervalMs / 5));
         if (error.contains("外部调用预算已达保护上限") || error.contains("预算记录暂不可用")) {
@@ -1457,12 +1534,20 @@ public class SourceCollector {
             }
             cacheRewritePage(tx, sourceId, page, completedAt);
             if (current.path("autoRepostEnabled").asBoolean()) {
+                boolean unlimited = isUnlimitedAutoRepost(current);
+                long unlimitedCutoff = unlimited ? resolveUnlimitedCutoffMs(current) : 0L;
                 for (TextPost post : page.posts()) {
                     if (!sourceId.equals(post.authorId())) continue;
                     if (!newIds.contains(post.id())) {
                         ObjectNode earlier = tx.get("auto_repost", post.id());
-                        if (earlier == null || !earlier.path("quoteSourceNeedsReview").asBoolean()
-                                || !Set.of("EVALUATING", "JUDGE_FAILED", "SKIPPED").contains(earlier.path("status").asText())) continue;
+                        long pubAt = post.publishedAt() == null ? 0L : post.publishedAt().toEpochMilli();
+                        boolean unlimitedFreshUnprocessed = unlimited && earlier == null
+                                && (unlimitedCutoff <= 0L || pubAt >= unlimitedCutoff);
+                        if (!unlimitedFreshUnprocessed
+                                && (earlier == null || !earlier.path("quoteSourceNeedsReview").asBoolean()
+                                    || !Set.of("EVALUATING", "JUDGE_FAILED", "SKIPPED").contains(earlier.path("status").asText()))) {
+                            continue;
+                        }
                     }
                     ObjectNode saved = tx.rewriteMaterial(post.id(), completedAt);
                     if (saved != null) quoteCandidates.add(saved);

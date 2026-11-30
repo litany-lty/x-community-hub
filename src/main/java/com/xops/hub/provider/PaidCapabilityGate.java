@@ -86,6 +86,7 @@ public class PaidCapabilityGate {
         boolean running;
         boolean reportedFailureDuringRun;
         long deferredUntil;
+        long minNextRetryAtEpochMs;
 
         RetryTaskEntry(
                 String idempotencyKey,
@@ -372,6 +373,22 @@ public class PaidCapabilityGate {
         }
     }
 
+    /** Push a pending retry (or the next retry after an in-flight failure) out to a later window reset time. */
+    public boolean deferPendingRetry(String key, long notBeforeMs) {
+        if (key == null || key.isBlank() || notBeforeMs <= 0L) return false;
+        RetryTaskEntry entry = retryLedger.get(key.trim());
+        if (entry == null) return false;
+        synchronized (entry) {
+            if (entry.running) {
+                entry.minNextRetryAtEpochMs = Math.max(entry.minNextRetryAtEpochMs, notBeforeMs);
+                return true;
+            }
+            if (entry.state != RetryState.PENDING) return false;
+            entry.nextRetryAtEpochMs = Math.max(entry.nextRetryAtEpochMs, notBeforeMs);
+            return true;
+        }
+    }
+
     public boolean isExhausted(String idempotencyKey) {
         if (idempotencyKey == null || idempotencyKey.isBlank()) return false;
         RetryTaskEntry entry = retryLedger.get(idempotencyKey.trim());
@@ -442,6 +459,7 @@ public class PaidCapabilityGate {
                         && nowMs >= entry.nextRetryAtEpochMs) {
                     entry.running = true;
                     entry.reportedFailureDuringRun = false;
+                    entry.minNextRetryAtEpochMs = 0L;
                     entry.retryCount++;
                     dueEntries.add(entry);
                 }
@@ -477,8 +495,9 @@ public class PaidCapabilityGate {
                         entry.nextRetryAtEpochMs = 0L;
                     } else {
                         entry.state = RetryState.PENDING;
-                        entry.nextRetryAtEpochMs = clock.millis() + RETRY_INTERVAL_MS;
+                        entry.nextRetryAtEpochMs = Math.max(clock.millis() + RETRY_INTERVAL_MS, entry.minNextRetryAtEpochMs);
                     }
+                    entry.minNextRetryAtEpochMs = 0L;
                 } else {
                     entry.state = RetryState.SUCCEEDED;
                     entry.lastError = "";

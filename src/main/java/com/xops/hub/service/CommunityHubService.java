@@ -445,14 +445,30 @@ public class CommunityHubService {
             boolean backgroundExecution,
             boolean preferStored
     ) {
+        return analyzeWorkspaceBundle(rawHandle, targetPeriod, requestedProvider, forceRefresh, clientIp,
+                expectedAccountId, continueRelations, backgroundExecution, preferStored, null);
+    }
+
+    private MultiPeriodDashboardBundle analyzeWorkspaceBundle(
+            String rawHandle,
+            ReportPeriod targetPeriod,
+            String requestedProvider,
+            boolean forceRefresh,
+            String clientIp,
+            String expectedAccountId,
+            boolean continueRelations,
+            boolean backgroundExecution,
+            boolean preferStored,
+            String scheduledRetryKey
+    ) {
         return OwnerArchiveAccess.duringRefresh(properties.getDiskCacheDir(), expectedAccountId,
                 () -> loadWorkspaceBundle(rawHandle, targetPeriod, requestedProvider, forceRefresh, clientIp,
-                        expectedAccountId, continueRelations, backgroundExecution, preferStored));
+                        expectedAccountId, continueRelations, backgroundExecution, preferStored, scheduledRetryKey));
     }
 
     private MultiPeriodDashboardBundle loadWorkspaceBundle(String rawHandle, ReportPeriod targetPeriod,
             String requestedProvider, boolean forceRefresh, String clientIp, String expectedAccountId,
-            boolean continueRelations, boolean backgroundExecution, boolean preferStored) {
+            boolean continueRelations, boolean backgroundExecution, boolean preferStored, String scheduledRetryKey) {
         ReportPeriod resolvedPeriod = targetPeriod != null ? targetPeriod : ReportPeriod.HOURS_24;
         String handle = HandleNormalizer.normalize(rawHandle);
         String handleKey = validateIsolatedHandleKey(handle);
@@ -547,7 +563,9 @@ public class CommunityHubService {
 
             // Every request reads real persistence under the same account lock, including cold starts.
             boolean authorCaller = isAuthorIdentity(handleKey, expectedAccountId);
-            if (authorCaller && forceRefresh) {
+            boolean fromScheduledRetry = scheduledRetryKey != null && !scheduledRetryKey.isBlank();
+            boolean explicitActiveRefresh = forceRefresh && !fromScheduledRetry;
+            if (authorCaller && explicitActiveRefresh) {
                 if (twitterApiIoProvider != null) {
                     twitterApiIoProvider.resetFreeCircuitForActiveSync();
                 }
@@ -742,18 +760,21 @@ public class CommunityHubService {
 
             boolean bindPaidScope = authorCaller || !twitterApiIoProvider.isUsingLoopbackBaseUrl() || paidCapabilityGate != null;
             String scopedCaller = authorCaller ? com.xops.hub.provider.PaidCapabilityGate.PRIVILEGED_USERNAME : handleKey;
-            if (authorCaller && forceRefresh && twitterApiIoProvider != null) {
-                twitterApiIoProvider.resetFreeCircuitForActiveSync();
-            }
+            String workspaceRetryKey = fromScheduledRetry
+                    ? scheduledRetryKey
+                    : (authorCaller ? "workspace-sync:elidlicom:" : "workspace-free-sync:" + handleKey + ":") + today;
             TwitterApiIoProvider.SyncOutcome outcome;
             AccountStore.StoredAccount savedReport;
             activeForegroundSyncs.incrementAndGet();
             try {
+                if (fromScheduledRetry && authorCaller && twitterApiIoProvider.isBackgroundPaidBudgetExhausted()) {
+                    throw new XDataProviderException(429, com.xops.hub.provider.UpstreamBudgetGuard.BUDGET_REACHED_MESSAGE);
+                }
                 AccountStore.StoredAccount baseStore = stored;
-                boolean staleOwnerFreeHead = authorCaller && stored != null
+                boolean staleOwnerFreeHead = authorCaller && !fromScheduledRetry && stored != null
                         && twitterApiIoProvider.canReadTimelineForFree("")
                         && (now.getEpochSecond() - stored.syncedAt() >= 45L);
-                boolean doHeadSync = (authorCaller && forceRefresh) || staleOwnerFreeHead || !canContinueDailyRefresh(stored, now);
+                boolean doHeadSync = (authorCaller && explicitActiveRefresh) || staleOwnerFreeHead || !canContinueDailyRefresh(stored, now);
                 outcome = bindPaidScope
                         ? com.xops.hub.provider.PaidCapabilityGate.withCaller(handleKey, expectedAccountId, authorCaller,
                                 () -> twitterApiIoProvider.syncStoreByHours(
@@ -764,22 +785,18 @@ public class CommunityHubService {
                 savedReport = saveReportStore(handleKey, expectedAccountId, stored, outcome.store(), quotaEntry);
                 if (paidCapabilityGate != null && (authorCaller || properties.isFxtwitterEnabled())) {
                     String retryCategory = authorCaller ? "twitterapi_io_read" : "fxtwitter_free_read";
-                    String syncRetryKey = (authorCaller ? "workspace-sync:elidlicom:" : "workspace-free-sync:" + handleKey + ":")
-                            + Math.max(1L, outcome.store().dailyRefreshStartedAt());
-                    String dayRetryKey = (authorCaller ? "workspace-sync:elidlicom:" : "workspace-free-sync:" + handleKey + ":") + today;
                     if (outcome.degraded()) {
                         paidCapabilityGate.scheduleIdempotentRetry(
-                                syncRetryKey,
+                                workspaceRetryKey,
                                 retryCategory,
                                 scopedCaller,
                                 expectedAccountId,
                                 authorCaller ? "工作台付费同步存在未完成项" : "工作台免费公开数据同步存在未完成项",
-                                () -> analyzeWorkspaceBundle(handle, ReportPeriod.HOURS_24, requestedProvider, true, clientIp, expectedAccountId, false),
-                                forceRefresh, authorCaller
+                                () -> analyzeWorkspaceBundle(handle, ReportPeriod.HOURS_24, requestedProvider, false, clientIp, expectedAccountId, false, true, false, workspaceRetryKey),
+                                explicitActiveRefresh, authorCaller
                         );
                     } else {
-                        paidCapabilityGate.markSucceeded(syncRetryKey);
-                        paidCapabilityGate.markSucceeded(dayRetryKey);
+                        paidCapabilityGate.markSucceeded(workspaceRetryKey);
                     }
                 }
             } catch (XDataProviderException ex) {
@@ -790,15 +807,14 @@ public class CommunityHubService {
                         && ex.getStatusCode() != 404;
                 if (paidCapabilityGate != null && (authorCaller || retryableFreeFailure)) {
                     String retryCategory = authorCaller ? "twitterapi_io_read" : "fxtwitter_free_read";
-                    String errRetryKey = (authorCaller ? "workspace-sync:elidlicom:" : "workspace-free-sync:" + handleKey + ":") + today;
                     paidCapabilityGate.scheduleIdempotentRetry(
-                            errRetryKey,
+                            workspaceRetryKey,
                             retryCategory,
                             scopedCaller,
                             expectedAccountId,
                             ex.getMessage(),
-                            () -> analyzeWorkspaceBundle(handle, ReportPeriod.HOURS_24, requestedProvider, true, clientIp, expectedAccountId, false),
-                            forceRefresh, authorCaller
+                            () -> analyzeWorkspaceBundle(handle, ReportPeriod.HOURS_24, requestedProvider, false, clientIp, expectedAccountId, false, true, false, workspaceRetryKey),
+                            explicitActiveRefresh, authorCaller
                     );
                 }
                 if (stored != null && stored.profile() != null && temporaryReportFailure(ex)) {
@@ -3186,9 +3202,18 @@ public class CommunityHubService {
         if (paidCapabilityGate == null) return;
         String key = retry.key();
         long due = paidCapabilityGate.nextRetryTimeMs();
+        long searchCircuitRemMs = properties.isFxtwitterEnabled() && twitterApiIoProvider != null
+                ? twitterApiIoProvider.freeSearchCircuitRemainingMs() : 0L;
+        if (searchCircuitRemMs > 0L) {
+            long afterCircuitMs = System.currentTimeMillis() + searchCircuitRemMs + 5_000L;
+            due = Math.max(due, afterCircuitMs);
+        }
         boolean deferred = defer && paidCapabilityGate.deferRunningRetry(key, due);
         var scheduled = paidCapabilityGate.scheduleIdempotentRetry(key, "fxtwitter_free_read", retry.handle(), retry.accountId(), failure,
                 () -> runTop50Account(retry.handle(), retry.accountId(), key, resolveZoneId()));
+        if (!deferred && due > scheduled.nextRetryAtEpochMs()) {
+            paidCapabilityGate.deferPendingRetry(key, due);
+        }
         int attempts = Math.max(0, scheduled.retryCount() - (deferred ? 1 : 0));
         writeTop50Retry(retry.accountId(), new Top50Retry(retry.handle(), retry.accountId(), retry.scheduledDay(), attempts, due, failure));
     }
