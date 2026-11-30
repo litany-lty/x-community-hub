@@ -290,7 +290,7 @@ assert.match(previewEls.assistantRewriteStatus.textContent, /尚无监听作者�
 assert.match(previewEls.assistantRewriteStatus.textContent, /今日洗稿.*手动/);
 previewCtx.renderAssistantMonitor({
     sources: [
-        { id: "src-openai", status: "ACTIVE", autoRewriteEnabled: true, autoRepostEnabled: true, autoRepostUnlimited: true },
+        { id: "src-openai", status: "ACTIVE", autoRewriteEnabled: true, autoRepostEnabled: true, autoRepostUnlimited: true, autoRepostMaxAgeHours: 24, autoRepostRuleHint: "仅转发1天内发布" },
         { id: "s2", status: "PAUSED", autoRewriteEnabled: true },
         { id: "s3", status: "ACTIVE", autoRepostEnabled: true }
     ]
@@ -298,13 +298,21 @@ previewCtx.renderAssistantMonitor({
 assert.match(previewEls.assistantRewriteStatus.textContent, /1 位监听作者已开启自动洗稿/);
 assert.match(previewEls.assistantSourcesList.innerHTML, /data-source-autorepost-unlimited-toggle="src-openai" checked/);
 assert.match(previewEls.assistantSourcesList.innerHTML, /data-source-autorepost-unlimited-toggle="s3"/);
+assert.match(previewEls.assistantSourcesList.innerHTML, /data-source-autorepost-max-age="src-openai"[\s\S]*?<option value="24" selected>/);
+assert.match(previewEls.assistantSourcesList.innerHTML, /data-source-autorepost-max-age="s3"[\s\S]*?<option value="0" selected>1 天内（默认）<\/option>/);
+assert.match(previewEls.assistantSourcesList.innerHTML, /data-source-autorepost-hint="src-openai"/);
+assert.match(previewEls.assistantSourcesList.innerHTML, /maxlength="500"/);
 const collectedOverrides = previewCtx.collectSourceAutoRepostOverrides({
     querySelector: (selector) => {
         if (selector.includes("autorepost-toggle")) return { checked: true };
         if (selector.includes("autorepost-unlimited-toggle")) return { checked: true };
+        if (selector.includes("autorepost-max-age")) return { value: "24" };
+        if (selector.includes("autorepost-hint")) return { value: "  仅转发1天内发布  " };
         return null;
     }
 }, "src-openai");
+assert.equal(collectedOverrides.autoRepostMaxAgeHours, 24);
+assert.equal(collectedOverrides.autoRepostRuleHint, "仅转发1天内发布");
 assert.strictEqual(collectedOverrides.autoRepostEnabled, true);
 assert.strictEqual(collectedOverrides.autoRepostUnlimited, true);
 

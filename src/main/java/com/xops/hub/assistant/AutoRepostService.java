@@ -1557,8 +1557,15 @@ public class AutoRepostService {
         if (req.has("autoRepostTemplate")) {
             effectiveSource.put("autoRepostTemplate", req.path("autoRepostTemplate").asText("").strip());
         }
+        if (req.has("autoRepostMaxAgeHours") && req.path("autoRepostMaxAgeHours").isIntegralNumber()) {
+            int maxHours = Math.max(0, Math.min(SourceCollector.MAX_AUTO_REPOST_AGE_HOURS,
+                    req.path("autoRepostMaxAgeHours").asInt(0)));
+            effectiveSource.put("autoRepostMaxAgeHours", maxHours);
+        }
         if (req.has("autoRepostRuleHint")) {
-            effectiveSource.put("autoRepostRuleHint", req.path("autoRepostRuleHint").asText("").strip());
+            String rawHint = req.path("autoRepostRuleHint").asText("").strip();
+            effectiveSource.put("autoRepostRuleHint",
+                    PiAgentViralJudge.truncateCodePoints(rawHint, SourceCollector.MAX_AUTO_REPOST_RULE_LENGTH));
         }
         if (req.has("autoRepostMinScore") && req.path("autoRepostMinScore").isIntegralNumber()) {
             int rawReqScore = req.path("autoRepostMinScore").asInt(SourceCollector.DEFAULT_AUTO_REPOST_MIN_SCORE);
@@ -1805,10 +1812,11 @@ public class AutoRepostService {
         int minScore = SourceCollector.resolveAutoRepostMinScore(source);
         String tpl = source.path("autoRepostTemplate").asText("").strip();
         String ruleHint = source.path("autoRepostRuleHint").asText("").strip();
+        long maxAgeMs = SourceCollector.resolveEffectiveMaxAgeMs(source);
         String activePolish = ctx.postPolishEnabled() ? ctx.postPolishPrompt().strip() : "";
         boolean unlimited = SourceCollector.isUnlimitedAutoRepost(source);
         return ctx.ownerAccountId() + "|" + previewMaterialFingerprint(material) + "|" + quoteAuthorFollowers(source, material)
-                + "|" + textMode + "|" + minScore + "|" + unlimited + "|" + tpl + "|" + ruleHint + "|"
+                + "|" + textMode + "|" + minScore + "|" + unlimited + "|" + maxAgeMs + "|" + tpl + "|" + ruleHint + "|"
                 + ctx.generationProvider() + ":" + ctx.generationModel() + "|" + ctx.styleProfile().hashCode()
                 + "|" + ctx.preferencesText().hashCode() + "|" + activePolish.hashCode();
     }
@@ -1897,6 +1905,8 @@ public class AutoRepostService {
                 .put("autoRewriteEnabled", effectiveSource.path("autoRewriteEnabled").asBoolean(false))
                 .put("textMode", textMode)
                 .put("minScore", minScore)
+                .put("autoRepostMaxAgeHours", Math.max(0, effectiveSource.path("autoRepostMaxAgeHours").asInt(0)))
+                .put("effectiveMaxAgeMs", SourceCollector.resolveEffectiveMaxAgeMs(effectiveSource))
                 .put("ruleHint", effectiveSource.path("autoRepostRuleHint").asText("").strip())
                 .put("template", effectiveSource.path("autoRepostTemplate").asText("").strip())
                 .put("sameAuthorCooldownHours", 16)
@@ -2034,6 +2044,41 @@ public class AutoRepostService {
         return matNode;
     }
 
+    private static ObjectNode buildExpiredPreviewDecision(
+            String persistedStatus,
+            int minScore,
+            String textMode,
+            long configuredMaxAgeMs,
+            String publishedTweetUrl
+    ) {
+        String reason = "发布时间已超过配置的时效窗口（" + SourceCollector.formatMaxAgeLabel(configuredMaxAgeMs) + "）";
+        return object()
+                .put("evaluated", true)
+                .put("wouldAutoRepost", false)
+                .put("contentPass", false)
+                .put("directPass", false)
+                .put("authorCooldownBlocked", false)
+                .put("viralPass", false)
+                .put("accountFit", false)
+                .put("viralScore", 0)
+                .put("factScore", 0)
+                .put("trendScore", 0)
+                .put("attentionScore", 0)
+                .put("minScore", minScore)
+                .put("fitScore", 0)
+                .put("decisionCode", "SKIP_EXPIRED")
+                .put("persistedStatus", persistedStatus)
+                .put("category", "")
+                .put("summary", "")
+                .put("baseReason", reason)
+                .put("reason", reason)
+                .put("commentText", "")
+                .put("publishedTweetUrl", publishedTweetUrl == null ? "" : publishedTweetUrl)
+                .put("textMode", textMode)
+                .put("cached", false)
+                .put("fallbackUsed", false);
+    }
+
     private ObjectNode resolveStoredDecisionIfAvailable(
             ObjectNode m,
             AuthorPreviewContext ctx
@@ -2044,19 +2089,32 @@ public class AutoRepostService {
         boolean useTemplate = "TEMPLATE".equals(textMode);
         int minScore = SourceCollector.resolveAutoRepostMinScore(effectiveSource);
         String ruleHint = effectiveSource.path("autoRepostRuleHint").asText("").strip();
+        long configuredMaxAgeMs = SourceCollector.resolveEffectiveMaxAgeMs(effectiveSource);
         String cacheKey = buildPreviewCacheKey(m, ctx);
+
+        ObjectNode rec = ctx.autoRepostsByMaterialId().get(materialId);
+        String recordedStatus = rec == null ? "" : rec.path("status").asText("");
+        long publishedAtMs = m.path("publishedAt").asLong(0L);
+        if (!QUOTE_DELIVERY_STATUSES.contains(recordedStatus)
+                && configuredMaxAgeMs > 0L
+                && publishedAtMs > 0L
+                && clock.millis() - publishedAtMs > configuredMaxAgeMs) {
+            return buildExpiredPreviewDecision(
+                    recordedStatus, minScore, textMode, configuredMaxAgeMs,
+                    rec == null ? "" : rec.path("publishedTweetUrl").asText(""));
+        }
 
         ObjectNode cached = cachedQuotePreview(cacheKey);
         if (cached != null && cached.has("preview")) {
             ObjectNode decision = cached.path("preview").deepCopy();
             decision.put("evaluated", true).put("cached", true);
-            return applySingleItemAuthorCooldownOverlay(decision, materialId, m.path("publishedAt").asLong(0), ctx);
+            return applySingleItemAuthorCooldownOverlay(decision, materialId, publishedAtMs, ctx);
         }
 
         boolean sameRuleHint = ruleHint.equals(ctx.storedSource().path("autoRepostRuleHint").asText("").strip());
+        boolean sameMaxAge = configuredMaxAgeMs == SourceCollector.resolveEffectiveMaxAgeMs(ctx.storedSource());
         boolean customGenRequested = !ctx.generationProvider().isBlank() && !"chatgpt".equalsIgnoreCase(ctx.generationProvider());
-        ObjectNode rec = ctx.autoRepostsByMaterialId().get(materialId);
-        if (rec != null && sameRuleHint && !customGenRequested && previewMatchesMaterial(rec, m)
+        if (rec != null && sameRuleHint && sameMaxAge && !customGenRequested && previewMatchesMaterial(rec, m)
                 && rec.path("quoteAuthorFollowers").asLong(m.path("authorFollowersCount").asLong()) == quoteAuthorFollowers(effectiveSource, m)) {
             String recStatus = rec.path("status").asText("");
             boolean hasScores = rec.has("viralScore") && rec.path("viralScore").asInt(0) > 0;
@@ -2078,11 +2136,15 @@ public class AutoRepostService {
                         ? rec.path("accountFit").asBoolean(false)
                         : (fitScore >= 68);
                 String category = rec.path("category").asText("ROUTINE");
+                boolean hasCustomRule = !ruleHint.isBlank();
+                boolean customRulePass = "PUBLISHED".equals(recStatus)
+                        || (!"SKIPPED".equals(recStatus) && credibility >= 50);
                 boolean directPass = PiAgentViralJudge.isDirectPassCategory(category)
-                        && accountFit && fitScore >= 65 && credibility >= 55 && factScore >= 50;
+                        && accountFit && fitScore >= 65 && credibility >= 55 && factScore >= 50
+                        && (!hasCustomRule || customRulePass);
                 boolean viralPass = directPass || (viralScore >= minScore && factScore >= 55 && credibility >= 60);
                 boolean fitPass = accountFit && (directPass ? fitScore >= 65 : fitScore >= 68);
-                boolean contentPass = viralPass && fitPass;
+                boolean contentPass = hasCustomRule ? customRulePass : (viralPass && fitPass);
                 boolean exemptAuthor = directPass && !strictRepostAuthorLock(rec);
                 boolean authorCooldown = !exemptAuthor && "SKIPPED_AUTHOR_COOLDOWN".equals(recStatus);
                 boolean effectiveGuardSkip = isGuardSkip && !(exemptAuthor && "SKIPPED_AUTHOR_COOLDOWN".equals(recStatus));
@@ -2106,6 +2168,11 @@ public class AutoRepostService {
                 String decisionCode = classifyDecisionCode(
                         exemptAuthor && "SKIPPED_AUTHOR_COOLDOWN".equals(recStatus) ? "" : recStatus,
                         authorCooldown, wouldRepost, viralPass, fitPass);
+                if (!contentPass && hasCustomRule && "WOULD_REPOST".equals(decisionCode) == false
+                        && !QUOTE_DELIVERY_STATUSES.contains(decisionCode)
+                        && !isGuardSkip && viralPass && fitPass) {
+                    decisionCode = "SKIP_RULE";
+                }
                 ObjectNode built = object()
                         .put("evaluated", true)
                         .put("wouldAutoRepost", wouldRepost)
@@ -2135,9 +2202,9 @@ public class AutoRepostService {
             }
         }
 
-        String recordedStatus = rec == null ? "" : rec.path("status").asText("");
+        String fallbackRecordedStatus = rec == null ? "" : rec.path("status").asText("");
         ObjectNode pending = object()
-                .put("persistedStatus", recordedStatus)
+                .put("persistedStatus", fallbackRecordedStatus)
                 .put("publishedTweetUrl", rec == null ? "" : rec.path("publishedTweetUrl").asText(""))
                 .put("evaluated", false)
                 .put("wouldAutoRepost", false)
@@ -2151,7 +2218,7 @@ public class AutoRepostService {
                 .put("attentionScore", 0)
                 .put("minScore", minScore)
                 .put("fitScore", 0)
-                .put("decisionCode", "PUBLISHED".equals(recordedStatus) ? "PUBLISHED" : "PENDING_EVAL")
+                .put("decisionCode", "PUBLISHED".equals(fallbackRecordedStatus) ? "PUBLISHED" : "PENDING_EVAL")
                 .put("reason", "")
                 .put("commentText", "")
                 .put("textMode", textMode);
@@ -2451,10 +2518,13 @@ public class AutoRepostService {
             String mid = m.path("id").asText("");
             PiAgentViralJudge.ViralJudgment j = batchJudgment.byMaterialId().get(mid);
             if (j == null) continue;
+            boolean hasCustomRule = !ruleHint.isBlank();
+            boolean customRulePass = j.shouldRepost() && j.credibility() >= 50;
             boolean directPass = (unlimitedPreview
                     ? PiAgentViralJudge.isUnlimitedNoticeCategory(j.category())
                     : PiAgentViralJudge.isDirectPassCategory(j.category()))
-                    && j.accountFit() && j.fitScore() >= 65 && j.credibility() >= 55 && j.factScore() >= 50;
+                    && j.accountFit() && j.fitScore() >= 65 && j.credibility() >= 55 && j.factScore() >= 50
+                    && (!hasCustomRule || customRulePass);
             boolean viralPass = directPass || (j.viralScore() >= minScore && j.factScore() >= 55 && j.credibility() >= 60);
             boolean fitPass = j.accountFit() && (directPass ? j.fitScore() >= 65 : j.fitScore() >= 68);
             boolean contentPass = j.shouldRepost();
@@ -2463,6 +2533,10 @@ public class AutoRepostService {
             String persistedStatus = existingRec == null ? "" : existingRec.path("status").asText("");
             String rawDecisionCode = classifyDecisionCode(directPass && "SKIPPED_AUTHOR_COOLDOWN".equals(persistedStatus)
                     ? "" : persistedStatus, false, contentPass, viralPass, fitPass);
+            if (!contentPass && hasCustomRule && !QUOTE_DELIVERY_STATUSES.contains(rawDecisionCode)
+                    && viralPass && fitPass) {
+                rawDecisionCode = "SKIP_RULE";
+            }
 
             String cacheKey = buildPreviewCacheKey(m, base);
             ObjectNode cachedEntry = object();
@@ -2612,6 +2686,18 @@ public class AutoRepostService {
             return quotePreviewEnvelope(base, selectedMaterial).set("preview", resolveStoredDecisionIfAvailable(selectedMaterial, base));
         }
 
+        long effectiveMaxAgeMs = SourceCollector.resolveEffectiveMaxAgeMs(effectiveSource);
+        long previewNowMs = clock.millis();
+        if (!QUOTE_DELIVERY_STATUSES.contains(persistedStatus)
+                && !forceWriteComment
+                && effectiveMaxAgeMs > 0L
+                && publishedAt > 0L
+                && previewNowMs - publishedAt > effectiveMaxAgeMs) {
+            ObjectNode expiredOut = quotePreviewEnvelope(base, selectedMaterial);
+            expiredOut.set("preview", buildExpiredPreviewDecision(persistedStatus, minScore, textMode, effectiveMaxAgeMs, ""));
+            return expiredOut;
+        }
+
         if (!forceRegenerate) {
             ObjectNode cached = cachedQuotePreview(cacheKey);
             if (cached != null && (!forceWriteComment || !cached.path("preview").path("commentText").asText("").isBlank())) {
@@ -2697,11 +2783,14 @@ public class AutoRepostService {
             attentionScore = j.attentionScore();
             fitScore = j.fitScore();
             category = j.category();
+            boolean hasCustomRule = !ruleHint.isBlank();
             boolean directPass = (unlimitedPreview
                     ? PiAgentViralJudge.isUnlimitedNoticeCategory(category)
                     : PiAgentViralJudge.isDirectPassCategory(category))
-                    && j.accountFit() && fitScore >= 65 && j.credibility() >= 55 && factScore >= 50;
-            viralPass = directPass || (!unlimitedPreview && viralScore >= minScore && factScore >= 55 && j.credibility() >= 60);
+                    && j.accountFit() && fitScore >= 65 && j.credibility() >= 55 && factScore >= 50
+                    && (!hasCustomRule || j.shouldRepost());
+            viralPass = directPass || ((!unlimitedPreview || hasCustomRule)
+                    && viralScore >= minScore && factScore >= 55 && j.credibility() >= 60);
             accountFit = j.accountFit() && (directPass ? fitScore >= 65 : fitScore >= 68);
             contentPass = j.shouldRepost();
             summary = j.summary();
@@ -2724,6 +2813,10 @@ public class AutoRepostService {
         String rawDecisionCode = classifyDecisionCode(
                 directPassPreview && "SKIPPED_AUTHOR_COOLDOWN".equals(evaluationStatus) ? "" : evaluationStatus,
                 false, contentPass, viralPass, accountFit);
+        if (!contentPass && !ruleHint.isBlank() && !QUOTE_DELIVERY_STATUSES.contains(rawDecisionCode)
+                && viralPass && accountFit) {
+            rawDecisionCode = "SKIP_RULE";
+        }
 
         ObjectNode baseOut = quotePreviewEnvelope(base, selectedMaterial);
 
@@ -3684,13 +3777,15 @@ public class AutoRepostService {
                 || countPendingAutoRepostRetries() >= MAX_PENDING_AUTO_REPOST_RETRIES) {
             return null;
         }
-        // Pass 1: Prefer newly published content within the 48h freshness window
+        // Pass 1: Prefer newly published content within the configured max-age or 48h freshness window
         for (ObjectNode source : unlockedSources) {
             if (XPublishClient.nextTweetPublishBudgetResetEpochMs(publishClient) > clock.millis()
                     || countPendingAutoRepostRetries() >= MAX_PENDING_AUTO_REPOST_RETRIES) {
                 return null;
             }
-            List<ObjectNode> freshCandidates = loadRepostCandidatesForWindow(source, PATROL_MAX_FRESHNESS_AGE_MS, false);
+            long effectiveMaxAgeMs = SourceCollector.resolveEffectiveMaxAgeMs(source);
+            long pass1WindowMs = effectiveMaxAgeMs > 0L ? effectiveMaxAgeMs : PATROL_MAX_FRESHNESS_AGE_MS;
+            List<ObjectNode> freshCandidates = loadRepostCandidatesForWindow(source, pass1WindowMs, false);
             if (freshCandidates.isEmpty()) continue;
             String publishedMaterialId = processAuthorBatchInternal(source, freshCandidates, true, false, false, checkedOwnerId);
             if (publishedMaterialId != null && !publishedMaterialId.isBlank()) {
@@ -3709,6 +3804,9 @@ public class AutoRepostService {
         }
         // Pass 2: No new qualifying content across unlocked sources -> fall back to recent posts (strictly keeping 16h author lock)
         for (ObjectNode source : unlockedSources) {
+            if (SourceCollector.resolveEffectiveMaxAgeMs(source) > 0L) {
+                continue;
+            }
             if (XPublishClient.nextTweetPublishBudgetResetEpochMs(publishClient) > clock.millis()
                     || countPendingAutoRepostRetries() >= MAX_PENDING_AUTO_REPOST_RETRIES) {
                 return null;
@@ -3766,9 +3864,12 @@ public class AutoRepostService {
         if (!requestedUnlimited && isInAutoRepostQuietWindow(now)) {
             return "";
         }
-        long maxAgeMs = recentArchiveFallback
-                ? RECENT_REPOST_FALLBACK_MAX_AGE_MS
-                : (patrolMode ? PATROL_MAX_FRESHNESS_AGE_MS : MAX_FRESHNESS_AGE_MS);
+        long snapshotEffectiveMaxAgeMs = SourceCollector.resolveEffectiveMaxAgeMs(sourceSnapshot);
+        long maxAgeMs = snapshotEffectiveMaxAgeMs > 0L
+                ? snapshotEffectiveMaxAgeMs
+                : (recentArchiveFallback
+                        ? RECENT_REPOST_FALLBACK_MAX_AGE_MS
+                        : (patrolMode ? PATROL_MAX_FRESHNESS_AGE_MS : MAX_FRESHNESS_AGE_MS));
         List<ObjectNode> filtered = new ArrayList<>();
         java.util.Set<String> seenIds = new java.util.LinkedHashSet<>();
         for (ObjectNode m : materialSnapshots) {
@@ -3847,6 +3948,10 @@ public class AutoRepostService {
             long enabledAt = unlimitedMode
                     ? SourceCollector.resolveUnlimitedCutoffMs(liveSource)
                     : liveSource.path("autoRepostEnabledAt").asLong(0L);
+            long liveConfiguredMaxAgeMs = SourceCollector.resolveConfiguredMaxAgeMs(liveSource);
+            long liveEffectiveMaxAgeMs = SourceCollector.resolveEffectiveMaxAgeMs(liveSource);
+            long effectiveMaxAgeMs = liveEffectiveMaxAgeMs > 0L ? liveEffectiveMaxAgeMs : maxAgeMs;
+            long ruleUpdatedAt = liveSource.path("autoRepostRuleUpdatedAt").asLong(0L);
             String ownerAccountId = owner.path("accountId").asText("");
             String ownerUsername = owner.path("username").asText("i");
             String candidateAuthorId = liveSource.path("authorId").asText(sourceId);
@@ -3856,28 +3961,29 @@ public class AutoRepostService {
             for (ObjectNode snapMat : filtered) {
                 String mid = snapMat.path("id").asText("");
                 long pubAt = snapMat.path("publishedAt").asLong(0L);
-                if (!patrolMode && !recentArchiveFallback && enabledAt > 0L && pubAt < enabledAt) continue;
+                if (liveConfiguredMaxAgeMs <= 0L && !patrolMode && !recentArchiveFallback && enabledAt > 0L && pubAt < enabledAt) continue;
                 ObjectNode existingRec = tx.get("auto_repost", mid);
                 if (existingRec != null) {
                     if (!repostAuthorized(tx, existingRec, ownerAccountId)) continue;
                     if (existingRec.path("autoRetryAt").asLong() > 0L) continue;
+                    String recStatus = existingRec.path("status").asText("");
+                    boolean ruleReeval = "SKIPPED".equals(recStatus) && ruleUpdatedAt > existingRec.path("evaluatedAt").asLong(0L);
                     if (patrolMode || recentArchiveFallback) {
-                        String recStatus = existingRec.path("status").asText("");
                         boolean patrolRetryable = Set.of(
                                 "SKIPPED_COOLDOWN", "SKIPPED_AUTHOR_COOLDOWN", "SKIPPED_QUIET_HOURS", "JUDGE_FAILED"
                         ).contains(recStatus);
-                        if (!patrolRetryable && !correctedQuoteVerdict(existingRec)) continue;
+                        if (!patrolRetryable && !ruleReeval && !correctedQuoteVerdict(existingRec)) continue;
                     } else {
                         boolean canUnlockDeferred = existingRec.path("deferredPendingEval").asBoolean(false)
                                 && now >= existingRec.path("deferredUntilMs").asLong(0L);
-                        if (!canUnlockDeferred && !correctedQuoteVerdict(existingRec)) continue;
+                        if (!canUnlockDeferred && !ruleReeval && !correctedQuoteVerdict(existingRec)) continue;
                     }
                 }
                 ObjectNode liveMat = tx.rewriteMaterial(mid, clock.millis());
                 if (!SourceCollector.belongsToSource(snapMat, sourceId) || !SourceCollector.belongsToSource(liveMat, sourceId)
                         || !tx.retainedMaterialAuthorMatches(mid, sourceId)) continue;
                 long livePublishedAt = liveMat.path("publishedAt").asLong();
-                if (livePublishedAt <= 0 || livePublishedAt > clock.millis() || clock.millis() - livePublishedAt > maxAgeMs) continue;
+                if (livePublishedAt <= 0 || livePublishedAt > clock.millis() || clock.millis() - livePublishedAt > effectiveMaxAgeMs) continue;
                 String topicId = tx.publicationTopic(liveMat, mid);
                 ObjectNode prior = repostConflict(tx, mid, topicId);
                 if (prior != null) {
@@ -3920,7 +4026,7 @@ public class AutoRepostService {
                             .put("quoteSourceFingerprint", quoteSourceFingerprint(item.material()))
                             .put("quoteAuthorFollowers", quoteAuthorFollowers(liveSource, item.material()))
                             .put("strictSixteenHourAuthorLock", false)
-                            .put("candidateWindowMs", maxAgeMs)
+                            .put("candidateWindowMs", effectiveMaxAgeMs)
                             .put("deferredPendingEval", false));
                 }
                 ObjectNode prefs = AssistantWorkflow.preferences(tx);
@@ -4042,7 +4148,7 @@ public class AutoRepostService {
                         .put("quoteSourceFingerprint", quoteSourceFingerprint(item.material()))
                         .put("quoteAuthorFollowers", quoteAuthorFollowers(liveSource, item.material()))
                         .put("strictSixteenHourAuthorLock", patrolMode || recentArchiveFallback)
-                        .put("candidateWindowMs", maxAgeMs)
+                        .put("candidateWindowMs", effectiveMaxAgeMs)
                         .put("deferredPendingEval", false));
             }
             ObjectNode prefs = AssistantWorkflow.preferences(tx);

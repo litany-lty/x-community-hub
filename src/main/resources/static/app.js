@@ -3914,6 +3914,28 @@
         return saved;
     }
 
+    function formatAutoRepostMaxAgeLabel(hours) {
+        const h = Math.max(0, Math.round(Number(hours) || 0));
+        if (h <= 0) return "1 天内（默认）";
+        if (h === 24) return "1 天内";
+        if (h === 48) return "2 天内";
+        if (h === 168) return "7 天内";
+        if (h === 720) return "30 天内";
+        return `${h} 小时内`;
+    }
+
+    function renderSourceAutoRepostMaxAgeOptions(hours) {
+        const h = Math.max(0, Math.round(Number(hours) || 0));
+        const presets = [0, 4, 48, 168, 720];
+        const options = presets.map((val) =>
+            `<option value="${val}"${h === val ? " selected" : ""}>${formatAutoRepostMaxAgeLabel(val)}</option>`
+        );
+        if (h > 0 && !presets.includes(h)) {
+            options.push(`<option value="${h}" selected>${formatAutoRepostMaxAgeLabel(h)}</option>`);
+        }
+        return options.join("");
+    }
+
     function collectSourceAutoRepostOverrides(row, sourceId) {
         if (!row || !sourceId) return {};
         const escSel = typeof CSS !== "undefined" && typeof CSS.escape === "function"
@@ -3923,6 +3945,7 @@
         const unlimitedToggle = row.querySelector(`[data-source-autorepost-unlimited-toggle="${escSel}"]`);
         const rewriteToggle = row.querySelector(`[data-source-autorewrite-toggle="${escSel}"]`);
         const modeEl = row.querySelector(`[data-source-autorepost-mode="${escSel}"]`);
+        const maxAgeEl = row.querySelector(`[data-source-autorepost-max-age="${escSel}"]`);
         const scoreEl = row.querySelector(`[data-source-autorepost-score="${escSel}"]`);
         const tplEl = row.querySelector(`[data-source-autorepost-template="${escSel}"]`);
         const hintEl = row.querySelector(`[data-source-autorepost-hint="${escSel}"]`);
@@ -3931,6 +3954,7 @@
         if (unlimitedToggle) payload.autoRepostUnlimited = Boolean(unlimitedToggle.checked);
         if (rewriteToggle) payload.autoRewriteEnabled = Boolean(rewriteToggle.checked);
         if (modeEl) payload.autoRepostTextMode = modeEl.value;
+        if (maxAgeEl && maxAgeEl.value !== "") payload.autoRepostMaxAgeHours = Math.max(0, Number(maxAgeEl.value) || 0);
         if (scoreEl && scoreEl.value !== "") payload.autoRepostMinScore = Number(scoreEl.value);
         if (tplEl) payload.autoRepostTemplate = tplEl.value.trim();
         if (hintEl) payload.autoRepostRuleHint = hintEl.value.trim();
@@ -4097,6 +4121,8 @@
             case "WOULD_REPOST": return { cls: "ok", label: "会转发" };
             case "SKIP_AUTHOR_COOLDOWN": return { cls: "running", label: "账号 CD" };
             case "SKIP_NOT_FIT": return { cls: "running", label: "不契合" };
+            case "SKIP_EXPIRED": return { cls: "muted", label: "超出时效" };
+            case "SKIP_RULE": return { cls: "muted", label: "不符规则" };
             case "SKIP_LOW_HEAT": return { cls: "muted", label: "热度不足" };
             case "SKIP_DUPLICATE": return { cls: "muted", label: "同事件已转" };
             case "SKIP_LIMIT": return { cls: "muted", label: "达日上限" };
@@ -4316,6 +4342,13 @@
             const autoOn = Boolean(sourceInfo.autoRepostEnabled);
             const unlimitedOn = isUnlimitedAutoRepostSource(sourceInfo);
             const rewriteOn = Boolean(sourceInfo.autoRewriteEnabled);
+            const effectiveAgeMs = Number(sourceInfo.effectiveMaxAgeMs || 0);
+            const rawMaxAgeHours = Number(sourceInfo.autoRepostMaxAgeHours || 0);
+            const ageHours = rawMaxAgeHours > 0
+                ? rawMaxAgeHours
+                : (effectiveAgeMs > 0 ? Math.max(1, Math.round(effectiveAgeMs / 3600000)) : 0);
+            const ageLabel = ageHours > 0 ? formatAutoRepostMaxAgeLabel(ageHours) : "";
+            const hasCustomRule = Boolean(String(sourceInfo.ruleHint || sourceInfo.autoRepostRuleHint || "").trim());
             const modeText = unlimitedOn
                 ? (rewriteOn ? "无限制转推+洗稿" : "无限制转推")
                 : (autoOn && rewriteOn
@@ -4327,10 +4360,18 @@
                 ruleEl.textContent = active && rewriteOn ? "洗稿发送已开启" : "仅手动洗稿";
             } else if (unlimitedOn) {
                 ruleEl.className = "assistant-state ok";
-                ruleEl.textContent = `${modeText} · 发布/更新/重大通知${isTpl ? " · 固定文案" : ""}`;
+                const parts = [modeText, "发布/更新/重大通知"];
+                if (ageLabel) parts.push(ageLabel);
+                if (hasCustomRule) parts.push("自定义规则");
+                if (isTpl) parts.push("固定文案");
+                ruleEl.textContent = parts.join(" · ");
             } else {
                 ruleEl.className = `assistant-state ${(autoOn || rewriteOn) ? "ok" : "muted"}`;
-                ruleEl.textContent = `${modeText} · 潜力≥${minScore}${isTpl ? " · 固定文案" : ""}`;
+                const parts = [modeText, `潜力≥${minScore}`];
+                if (ageLabel) parts.push(ageLabel);
+                if (hasCustomRule) parts.push("自定义规则");
+                if (isTpl) parts.push("固定文案");
+                ruleEl.textContent = parts.join(" · ");
             }
             ruleEl.hidden = false;
         }
@@ -6221,10 +6262,14 @@
                                 <option value="AI"${textMode === "AI" ? " selected" : ""}>AI 评述</option>
                                 <option value="TEMPLATE"${textMode === "TEMPLATE" ? " selected" : ""}>固定文案</option>
                             </select>
+                            <select class="x-select assistant-tier-select" data-source-autorepost-max-age="${esc(source.id)}" aria-label="时效窗口">
+                                ${renderSourceAutoRepostMaxAgeOptions(source.autoRepostMaxAgeHours)}
+                            </select>
                             <input type="number" class="autorepost-score-input" min="50" max="99" value="${minScore}" data-source-autorepost-score="${esc(source.id)}" aria-label="走热潜力阈值" title="走热潜力阈值（50-99）" />
+                            <input type="text" class="autorepost-tpl-input" maxlength="500" placeholder="转发规则（如：只转1天内模型发布与版本更新，不转日常互动）" value="${esc(source.autoRepostRuleHint || "")}" data-source-autorepost-hint="${esc(source.id)}" />
                             ${textMode === "TEMPLATE"
                                 ? `<input type="text" class="autorepost-tpl-input" maxlength="240" placeholder="固定附文（支持 {summary}）" value="${esc(source.autoRepostTemplate || "")}" data-source-autorepost-template="${esc(source.id)}" />`
-                                : `<input type="text" class="autorepost-tpl-input" maxlength="200" placeholder="侧重方向（如：重大人事、新品发布）" value="${esc(source.autoRepostRuleHint || "")}" data-source-autorepost-hint="${esc(source.id)}" />`}
+                                : ""}
                             <button type="button" class="x-outline-pill sm" data-source-autorepost-save="${esc(source.id)}">保存</button>
                         </div>` : ""}
                     </div>`;
@@ -11598,6 +11643,15 @@
                 const updated = await runAssistantMutation("source-tier",
                     `/sources/${encodeURIComponent(sourceId)}/config`, { intervalMinutes });
                 if (updated) showToast(`已切换为 ${intervalMinutes} 分钟采集档`);
+                return;
+            }
+            const maxAgeSelect = event.target.closest("[data-source-autorepost-max-age]");
+            if (maxAgeSelect) {
+                const sourceId = maxAgeSelect.dataset.sourceAutorepostMaxAge;
+                const autoRepostMaxAgeHours = Math.max(0, Number(maxAgeSelect.value) || 0);
+                const updated = await runAssistantMutation("source-autorepost-max-age",
+                    `/sources/${encodeURIComponent(sourceId)}/config`, { autoRepostMaxAgeHours });
+                if (updated) showToast(`已更新时效窗口：${formatAutoRepostMaxAgeLabel(autoRepostMaxAgeHours)}`);
                 return;
             }
             const autoToggle = event.target.closest("[data-source-autorepost-toggle]");

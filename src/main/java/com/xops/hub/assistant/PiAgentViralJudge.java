@@ -1106,17 +1106,27 @@ public class PiAgentViralJudge {
         String reason = truncate(json.path("reason").asText("").strip(), 140);
 
         int effectiveMin = Math.max(50, Math.min(99, input.minScore()));
+        boolean hasCustomRule = input.ruleHint() != null && !input.ruleHint().isBlank();
+        boolean customRulePass = "VIRAL_REPOST".equals(verdict) && credibility >= 50;
         boolean directPass = isDirectPassCategory(category)
-                && accountFit && fitScore >= 65 && credibility >= 55 && factScore >= 50;
-        boolean unlimitedNoticePass = isUnlimitedNoticeCategory(category)
-                && accountFit && fitScore >= 65 && credibility >= 55 && factScore >= 50;
+                && accountFit && fitScore >= 65 && credibility >= 55 && factScore >= 50
+                && (!hasCustomRule || customRulePass);
+        boolean unlimitedNoticePass = hasCustomRule
+                ? customRulePass
+                : (isUnlimitedNoticeCategory(category)
+                        && accountFit && fitScore >= 65 && credibility >= 55 && factScore >= 50);
         boolean viralPass = directPass || (viralScore >= effectiveMin && factScore >= 55 && credibility >= 60);
         boolean fitPass = accountFit && (directPass ? fitScore >= 65 : fitScore >= 68);
-        boolean pass = input.unlimitedAnnouncementOnly()
-                ? unlimitedNoticePass
-                : (input.onlyDirectPassAllowed()
-                        ? directPass
-                        : (directPass || ("VIRAL_REPOST".equals(verdict) && viralPass && fitPass)));
+        boolean pass;
+        if (input.onlyDirectPassAllowed()) {
+            pass = directPass;
+        } else if (hasCustomRule) {
+            pass = customRulePass;
+        } else if (input.unlimitedAnnouncementOnly()) {
+            pass = unlimitedNoticePass;
+        } else {
+            pass = directPass || ("VIRAL_REPOST".equals(verdict) && viralPass && fitPass);
+        }
 
         String comment = "";
         if (input.generateComment() && (pass || input.forceWriteComment())) {
@@ -1414,23 +1424,30 @@ public class PiAgentViralJudge {
             boolean accountFit = itemJson.has("accountFit")
                     ? itemJson.path("accountFit").asBoolean(false)
                     : (fitScore >= 68);
+            boolean hasCustomRule = batchInput.ruleHint() != null && !batchInput.ruleHint().isBlank();
+            boolean customRulePass = "VIRAL_REPOST".equals(verdict) && credibility >= 50;
             boolean directPass = isDirectPassCategory(category)
-                    && accountFit && fitScore >= 65 && credibility >= 55 && factScore >= 50;
-            boolean unlimitedNoticePass = isUnlimitedNoticeCategory(category)
-                    && accountFit && fitScore >= 65 && credibility >= 55 && factScore >= 50;
-            boolean effectiveDirectPass = batchInput.unlimitedAnnouncementOnly() ? unlimitedNoticePass : directPass;
+                    && accountFit && fitScore >= 65 && credibility >= 55 && factScore >= 50
+                    && (!hasCustomRule || customRulePass);
+            boolean unlimitedNoticePass = hasCustomRule
+                    ? customRulePass
+                    : (isUnlimitedNoticeCategory(category)
+                            && accountFit && fitScore >= 65 && credibility >= 55 && factScore >= 50);
+            boolean effectiveDirectPass = batchInput.unlimitedAnnouncementOnly()
+                    ? unlimitedNoticePass
+                    : (hasCustomRule && !batchInput.onlyDirectPassAllowed() ? customRulePass : directPass);
             boolean viralPass = effectiveDirectPass || (viralScore >= effectiveMin && factScore >= 55 && credibility >= 60);
             boolean fitPass = accountFit && (effectiveDirectPass ? fitScore >= 65 : fitScore >= 68);
             boolean qualifies = batchInput.unlimitedAnnouncementOnly()
                     ? unlimitedNoticePass
                     : (batchInput.onlyDirectPassAllowed()
                             ? directPass
-                            : (directPass || (viralPass && fitPass)));
+                            : (hasCustomRule ? customRulePass : (directPass || (viralPass && fitPass))));
             boolean rawVerdictPass = batchInput.unlimitedAnnouncementOnly()
                     ? unlimitedNoticePass
                     : (batchInput.onlyDirectPassAllowed()
                             ? directPass
-                            : (directPass || ("VIRAL_REPOST".equals(verdict) && qualifies)));
+                            : (hasCustomRule ? customRulePass : (directPass || ("VIRAL_REPOST".equals(verdict) && qualifies))));
             parsedRows.add(new ParsedRow(
                     cand,
                     effectiveDirectPass,
@@ -1670,7 +1687,10 @@ public class PiAgentViralJudge {
             payload.put("unlimitedAnnouncementOnly", true);
         }
         if (batchInput.currentHotContext() != null) payload.set("currentHotContext", batchInput.currentHotContext());
-        if (!batchInput.ruleHint().isBlank()) payload.put("customFocusHint", batchInput.ruleHint());
+        if (!batchInput.ruleHint().isBlank()) {
+            payload.put("customFocusHint", batchInput.ruleHint())
+                    .put("customRepostRule", batchInput.ruleHint());
+        }
         if (!batchInput.ownerPreferences().isBlank()) {
             payload.put("ownerPreferences", truncate(batchInput.ownerPreferences(), 400));
         } else {
@@ -1691,6 +1711,9 @@ public class PiAgentViralJudge {
             if (c.replies() != null) metrics.put("replies", c.replies());
             if (c.factualEvidence() != null) item.set("factualEvidence", c.factualEvidence());
             if (c.attentionEvidence() != null) item.set("attentionEvidence", c.attentionEvidence());
+        }
+        if (!batchInput.ruleHint().isBlank()) {
+            return "【最高优先级：用户自定义转发规则】请逐条严格按 customRepostRule 裁决每条候选推文是否符合转发要求（结合 ageMinutes 核对时间要求）：符合且真实可信（credibility >= 50）的标记 verdict = \"VIRAL_REPOST\"，不符合的一律标记 \"SKIP\"（不得因高热度或内置类别强行放行），并将最重要一条符合项填入 selectedMaterialId，只返回客观判定 JSON：\n" + payload;
         }
         if (batchInput.unlimitedAnnouncementOnly()) {
             return "当前为无限制监听模式：请逐条判定该监听作者的近期候选推文是否属于「发布（MODEL_RELEASE / MAJOR_LAUNCH）、版本更新（FEATURE_UPDATE / UPDATE_NOTICE）、重大通知（QUOTA_RESET / BREAKING_NEWS）」且真实可信并契合当前账号，符合条件项均标记 verdict = \"VIRAL_REPOST\" 并将最重要一条填入 selectedMaterialId；普通日常动态或非重大消息一律标记 \"SKIP\"，只返回客观判定 JSON：\n" + payload;
@@ -2152,10 +2175,16 @@ public class PiAgentViralJudge {
         if (input.factualEvidence() != null) payload.set("factualEvidence", input.factualEvidence());
         if (input.currentHotContext() != null) payload.set("currentHotContext", input.currentHotContext());
         if (input.attentionEvidence() != null) payload.set("attentionEvidence", input.attentionEvidence());
-        if (!input.ruleHint().isBlank()) payload.put("customFocusHint", input.ruleHint());
+        if (!input.ruleHint().isBlank()) {
+            payload.put("customFocusHint", input.ruleHint())
+                    .put("customRepostRule", input.ruleHint());
+        }
         if (!input.ownerPreferences().isBlank()) payload.put("ownerPreferences", truncate(input.ownerPreferences(), 400));
         if (input.ownerPreferences().isBlank()) {
             payload.put("defaultAccountPositioning", "聚焦 AI 模型与工程落地、Agent 工作流、科技商业拐点、独立产品与高密度技术洞察；排斥娱乐八卦、无信息量鸡汤寒暄与低质营销。");
+        }
+        if (!input.ruleHint().isBlank()) {
+            return "【最高优先级：用户自定义转发规则】请严格按 customRepostRule 裁决该推文是否应该转发（若规则包含时效要求，请结合 ageMinutes 一并严格核对）：满足 customRepostRule 且信息真实可信（credibility >= 50）时输出 verdict = \"VIRAL_REPOST\"；不满足 customRepostRule 的一律输出 verdict = \"SKIP\"（不得因高热度或内置类别放行），只返回客观判定 JSON：\n" + payload;
         }
         if (input.unlimitedAnnouncementOnly()) {
             return "当前为无限制监听模式：仅当该推文真实可信（credibility >= 55 且 factScore >= 50）、契合领域（accountFit = true 且 fitScore >= 65）且明确属于「发布（MODEL_RELEASE / MAJOR_LAUNCH）、版本更新（FEATURE_UPDATE / UPDATE_NOTICE）、重大通知（QUOTA_RESET / BREAKING_NEWS）」之一时输出 verdict = \"VIRAL_REPOST\"；普通日常动态、观点评论、非重大消息一律输出 \"SKIP\"，只返回客观判定 JSON：\n" + payload;

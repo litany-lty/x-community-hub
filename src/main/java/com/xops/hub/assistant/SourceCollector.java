@@ -43,6 +43,16 @@ public class SourceCollector {
 
     public static final Set<Integer> SUPPORTED_TIERS = Set.of(1, 5, 30);
     public static final int DEFAULT_AUTO_REPOST_MIN_SCORE = 70;
+    public static final int DEFAULT_AUTO_REPOST_MAX_AGE_HOURS = 24;
+    public static final long DEFAULT_AUTO_REPOST_MAX_AGE_MS = DEFAULT_AUTO_REPOST_MAX_AGE_HOURS * 3_600_000L;
+    public static final int MAX_AUTO_REPOST_AGE_HOURS = 720;
+    public static final int MAX_AUTO_REPOST_RULE_LENGTH = 500;
+    private static final Pattern RULE_MIN_PATTERN = Pattern.compile(
+            "(?i)(?:(\\d+)\\s*(?:分钟|分|min(?:ute)?s?)\\s*(?:以?内)|(?:最近|近)\\s*(\\d+)\\s*(?:分钟|分)|\\b(?:within|last|past)\\s+(\\d+)\\s*min(?:ute)?s?\\b)");
+    private static final Pattern RULE_HOUR_PATTERN = Pattern.compile(
+            "(?i)(?:(\\d+|半|一|二|两|三|四|五|六|七|八|九|十|十二|二十四)\\s*(?:个?小时|小时|h|hr|hours?)\\s*(?:以?内)|(?:最近|近)\\s*(\\d+|半|一|二|两|三|四|五|六|七|八|九|十|十二|二十四)\\s*(?:个?小时|小时|h|hr|hours?)|\\b(?:within|last|past)\\s+(\\d+)\\s*(?:h|hr|hours?)\\b)");
+    private static final Pattern RULE_DAY_PATTERN = Pattern.compile(
+            "(?i)(?:(\\d+|一|二|两|三|四|五|六|七|十)\\s*(?:天|日|d|days?)\\s*(?:以?内)|(?:最近|近)\\s*(\\d+|一|二|两|三|四|五|六|七|十)\\s*(?:天|日|d|days?)|\\b(?:within|last|past)\\s+(\\d+)\\s*(?:d|days?)\\b)");
     private static final Pattern HANDLE = Pattern.compile("^[A-Za-z0-9_]{1,15}$");
     private static final int STYLE_SAMPLE_LIMIT = 300;
     private static final int STYLE_PAGE_BATCH = 20;
@@ -152,6 +162,105 @@ public class SourceCollector {
         );
     }
 
+    public static long resolveConfiguredMaxAgeMs(ObjectNode source) {
+        if (source == null) return 0L;
+        int hours = source.path("autoRepostMaxAgeHours").asInt(0);
+        if (hours > 0) {
+            return Math.min(hours, MAX_AUTO_REPOST_AGE_HOURS) * 3_600_000L;
+        }
+        return parseTimeLimitFromRuleHintMs(source.path("autoRepostRuleHint").asText(""));
+    }
+
+    public static long resolveEffectiveMaxAgeMs(ObjectNode source) {
+        if (source == null) return DEFAULT_AUTO_REPOST_MAX_AGE_MS;
+        int hours = source.path("autoRepostMaxAgeHours").asInt(0);
+        if (hours < 0) {
+            return 0L;
+        }
+        if (hours > 0) {
+            return Math.min(hours, MAX_AUTO_REPOST_AGE_HOURS) * 3_600_000L;
+        }
+        long ruleMs = parseTimeLimitFromRuleHintMs(source.path("autoRepostRuleHint").asText(""));
+        return ruleMs > 0L ? ruleMs : DEFAULT_AUTO_REPOST_MAX_AGE_MS;
+    }
+
+    public static long parseTimeLimitFromRuleHintMs(String ruleHint) {
+        if (ruleHint == null || ruleHint.isBlank()) return 0L;
+        String text = ruleHint.strip();
+        var minMatcher = RULE_MIN_PATTERN.matcher(text);
+        if (minMatcher.find()) {
+            String raw = firstNonBlankGroup(minMatcher, 1, 2, 3);
+            int mins = parseTimeToken(raw);
+            if (mins >= 1 && mins <= MAX_AUTO_REPOST_AGE_HOURS * 60) {
+                return mins * 60_000L;
+            }
+        }
+        var hourMatcher = RULE_HOUR_PATTERN.matcher(text);
+        if (hourMatcher.find()) {
+            String raw = firstNonBlankGroup(hourMatcher, 1, 2, 3);
+            if ("半".equals(raw)) {
+                return 30L * 60_000L;
+            }
+            int hours = parseTimeToken(raw);
+            if (hours >= 1 && hours <= MAX_AUTO_REPOST_AGE_HOURS) {
+                return hours * 3_600_000L;
+            }
+        }
+        var dayMatcher = RULE_DAY_PATTERN.matcher(text);
+        if (dayMatcher.find()) {
+            String raw = firstNonBlankGroup(dayMatcher, 1, 2, 3);
+            int days = parseTimeToken(raw);
+            if (days >= 1 && days <= 30) {
+                return days * 24L * 3_600_000L;
+            }
+        }
+        return 0L;
+    }
+
+    public static String formatMaxAgeLabel(long maxAgeMs) {
+        if (maxAgeMs <= 0L) return "默认时效";
+        if (maxAgeMs % 86_400_000L == 0L) {
+            return (maxAgeMs / 86_400_000L) + " 天内";
+        }
+        if (maxAgeMs % 3_600_000L == 0L) {
+            return (maxAgeMs / 3_600_000L) + " 小时内";
+        }
+        return Math.max(1L, maxAgeMs / 60_000L) + " 分钟内";
+    }
+
+    private static String firstNonBlankGroup(java.util.regex.Matcher m, int... groups) {
+        for (int g : groups) {
+            String val = m.group(g);
+            if (val != null && !val.isBlank()) return val.strip();
+        }
+        return "";
+    }
+
+    private static int parseTimeToken(String raw) {
+        if (raw == null || raw.isBlank()) return 0;
+        switch (raw.strip()) {
+            case "一": return 1;
+            case "二":
+            case "两": return 2;
+            case "三": return 3;
+            case "四": return 4;
+            case "五": return 5;
+            case "六": return 6;
+            case "七": return 7;
+            case "八": return 8;
+            case "九": return 9;
+            case "十": return 10;
+            case "十二": return 12;
+            case "二十四": return 24;
+            default:
+                try {
+                    return Integer.parseInt(raw.strip());
+                } catch (NumberFormatException ex) {
+                    return 0;
+                }
+        }
+    }
+
     public List<ObjectNode> list() {
         long now = clock.millis();
         return store.tx(tx -> {
@@ -176,6 +285,8 @@ public class SourceCollector {
                                 .put("autoRepostTextMode", copy.path("autoRepostTextMode").asText("AI"))
                                 .put("autoRepostTemplate", copy.path("autoRepostTemplate").asText(""))
                                 .put("autoRepostMinScore", resolveAutoRepostMinScore(copy))
+                                .put("autoRepostMaxAgeHours", Math.max(0, Math.min(MAX_AUTO_REPOST_AGE_HOURS, copy.path("autoRepostMaxAgeHours").asInt(0))))
+                                .put("effectiveMaxAgeMs", resolveEffectiveMaxAgeMs(copy))
                                 .put("autoRepostRuleHint", copy.path("autoRepostRuleHint").asText(""));
                         if ("ACTIVE".equals(copy.path("status").asText())) {
                             long anchor = copy.path("lastCompleteAt").asLong(0) > 0
@@ -563,6 +674,7 @@ public class SourceCollector {
             if (!source.has("autoRepostTextMode")) source.put("autoRepostTextMode", "AI");
             if (!source.has("autoRepostTemplate")) source.put("autoRepostTemplate", "");
             if (!source.has("autoRepostMinScore")) source.put("autoRepostMinScore", DEFAULT_AUTO_REPOST_MIN_SCORE);
+            if (!source.has("autoRepostMaxAgeHours")) source.put("autoRepostMaxAgeHours", 0);
             if (!source.has("autoRepostRuleHint")) source.put("autoRepostRuleHint", "");
             source.remove("anchorSince");
             return tx.put("source", author.id(), source);
@@ -652,12 +764,30 @@ public class SourceCollector {
                 next.put("autoRepostMinScore", minScore)
                         .put("autoRepostMinScoreCustomized", true);
             }
+            boolean ruleChanged = false;
+            if (body.has("autoRepostMaxAgeHours")) {
+                int maxHours = body.path("autoRepostMaxAgeHours").asInt(-1);
+                if (!body.path("autoRepostMaxAgeHours").isIntegralNumber()
+                        || maxHours < 0 || maxHours > MAX_AUTO_REPOST_AGE_HOURS) {
+                    throw new IllegalArgumentException("时效窗口范围为 0–720 小时（0 表示默认）");
+                }
+                if (maxHours != current.path("autoRepostMaxAgeHours").asInt(0)) {
+                    ruleChanged = true;
+                }
+                next.put("autoRepostMaxAgeHours", maxHours);
+            }
             if (body.has("autoRepostRuleHint")) {
                 String hint = body.path("autoRepostRuleHint").asText("").strip();
-                if (hint.length() > 200) {
-                    throw new IllegalArgumentException("自定义判定补充条件不能超过 200 字");
+                if (hint.length() > MAX_AUTO_REPOST_RULE_LENGTH) {
+                    throw new IllegalArgumentException("自定义转发规则不能超过 " + MAX_AUTO_REPOST_RULE_LENGTH + " 字");
+                }
+                if (!hint.equals(current.path("autoRepostRuleHint").asText("").strip())) {
+                    ruleChanged = true;
                 }
                 next.put("autoRepostRuleHint", hint);
+            }
+            if (ruleChanged) {
+                next.put("autoRepostRuleUpdatedAt", now);
             }
             if (next.path("autoRepostEnabled").asBoolean(false)
                     && "TEMPLATE".equals(next.path("autoRepostTextMode").asText("AI"))
@@ -1536,22 +1666,44 @@ public class SourceCollector {
             if (current.path("autoRepostEnabled").asBoolean()) {
                 boolean unlimited = isUnlimitedAutoRepost(current);
                 long unlimitedCutoff = unlimited ? resolveUnlimitedCutoffMs(current) : 0L;
+                long configuredMaxAgeMs = resolveConfiguredMaxAgeMs(current);
+                long ruleUpdatedAt = current.path("autoRepostRuleUpdatedAt").asLong(0L);
+                java.util.Map<String, ObjectNode> candidateById = new java.util.LinkedHashMap<>();
                 for (TextPost post : page.posts()) {
                     if (!sourceId.equals(post.authorId())) continue;
+                    long pubAt = post.publishedAt() == null ? 0L : post.publishedAt().toEpochMilli();
                     if (!newIds.contains(post.id())) {
                         ObjectNode earlier = tx.get("auto_repost", post.id());
-                        long pubAt = post.publishedAt() == null ? 0L : post.publishedAt().toEpochMilli();
+                        String earlierStatus = earlier == null ? "" : earlier.path("status").asText("");
                         boolean unlimitedFreshUnprocessed = unlimited && earlier == null
                                 && (unlimitedCutoff <= 0L || pubAt >= unlimitedCutoff);
-                        if (!unlimitedFreshUnprocessed
-                                && (earlier == null || !earlier.path("quoteSourceNeedsReview").asBoolean()
-                                    || !Set.of("EVALUATING", "JUDGE_FAILED", "SKIPPED").contains(earlier.path("status").asText()))) {
+                        boolean windowEligible = configuredMaxAgeMs > 0L
+                                && pubAt > 0L && completedAt >= pubAt && completedAt - pubAt <= configuredMaxAgeMs
+                                && (earlier == null || ("SKIPPED".equals(earlierStatus)
+                                        && ruleUpdatedAt > earlier.path("evaluatedAt").asLong(0L)));
+                        boolean needsReviewRetry = earlier != null && earlier.path("quoteSourceNeedsReview").asBoolean()
+                                && Set.of("EVALUATING", "JUDGE_FAILED", "SKIPPED").contains(earlierStatus);
+                        if (!unlimitedFreshUnprocessed && !windowEligible && !needsReviewRetry) {
                             continue;
                         }
                     }
                     ObjectNode saved = tx.rewriteMaterial(post.id(), completedAt);
-                    if (saved != null) quoteCandidates.add(saved);
+                    if (saved != null) candidateById.put(post.id(), saved);
                 }
+                if (configuredMaxAgeMs > 0L) {
+                    for (ObjectNode m : tx.rewriteWindow(sourceId, "", completedAt - configuredMaxAgeMs, completedAt)) {
+                        String mid = m.path("id").asText("");
+                        if (mid.isBlank() || candidateById.containsKey(mid)) continue;
+                        ObjectNode earlier = tx.get("auto_repost", mid);
+                        String earlierStatus = earlier == null ? "" : earlier.path("status").asText("");
+                        boolean windowEligible = earlier == null
+                                || ("SKIPPED".equals(earlierStatus) && ruleUpdatedAt > earlier.path("evaluatedAt").asLong(0L));
+                        if (windowEligible) {
+                            candidateById.put(mid, m);
+                        }
+                    }
+                }
+                quoteCandidates.addAll(candidateById.values());
             }
             ObjectNode next = current.deepCopy().put("lastSuccessAt", completedAt).put("error", "")
                     .put("scanSince", scanSince)

@@ -1733,6 +1733,7 @@ class AutoRepostAndTierTest {
                     .put("intervalMinutes", 5)
                     .put("autoRepostEnabled", true)
                     .put("autoRepostEnabledAt", slot1Time.minusSeconds(7200).toEpochMilli())
+                    .put("autoRepostMaxAgeHours", 48)
                     .put("autoRepostTextMode", "AI")
                     .put("autoRepostMinScore", 70));
             ObjectNode m1 = mapper.createObjectNode()
@@ -2043,12 +2044,12 @@ class AutoRepostAndTierTest {
                     .put("id", "src-ds").put("authorId", "src-ds").put("username", "deepseek_ai")
                     .put("displayName", "DeepSeek").put("status", "ACTIVE").put("intervalMinutes", 5)
                     .put("lastSuccessAt", night1Slot1.toEpochMilli())
-                    .put("autoRepostEnabled", true).put("autoRepostMinScore", 70));
+                    .put("autoRepostEnabled", true).put("autoRepostMaxAgeHours", -1).put("autoRepostMinScore", 70));
             tx.put("source", "src-claude", mapper.createObjectNode()
                     .put("id", "src-claude").put("authorId", "src-claude").put("username", "claudeai")
                     .put("displayName", "Claude").put("status", "ACTIVE").put("intervalMinutes", 30)
                     .put("lastSuccessAt", night1Slot1.toEpochMilli())
-                    .put("autoRepostEnabled", true).put("autoRepostMinScore", 70));
+                    .put("autoRepostEnabled", true).put("autoRepostMaxAgeHours", -1).put("autoRepostMinScore", 70));
             AssistantWorkflow.ingest(tx, mapper.createObjectNode()
                     .put("id", "8100001").put("authorId", "src-ds").put("username", "deepseek_ai")
                     .put("text", "DeepSeek open-sources FlashMLA kernel achieving 3000 GB/s memory bandwidth on H800 GPUs.")
@@ -2730,6 +2731,203 @@ class AutoRepostAndTierTest {
             verify(publishClient, times(1)).createTweet(eq("write-token-d"), anyString(), eq(List.of()), eq("9200002"));
             assertThat(store.<ObjectNode>tx(tx -> tx.get("auto_repost", "9200002")).path("status").asText())
                     .isEqualTo("PUBLISHED");
+        } finally {
+            autoRepost.shutdown();
+            collector.stop();
+        }
+    }
+
+    @Test
+    void customRuleAndMaxAgeWindowHardControlRepostDecisionAndBackfill() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        ZoneId shanghai = ZoneId.of("Asia/Shanghai");
+        Instant now = ZonedDateTime.of(2026, 12, 1, 1, 0, 0, 0, shanghai).toInstant();
+        Clock clock = Clock.fixed(now, shanghai);
+
+        assertThat(SourceCollector.parseTimeLimitFromRuleHintMs("只转发1天内的新信息")).isEqualTo(24 * 3600_000L);
+        assertThat(SourceCollector.parseTimeLimitFromRuleHintMs("24小时内的模型发布")).isEqualTo(24 * 3600_000L);
+        assertThat(SourceCollector.parseTimeLimitFromRuleHintMs("仅看最近 30 分钟动态")).isEqualTo(30 * 60_000L);
+        assertThat(SourceCollector.parseTimeLimitFromRuleHintMs("last 2 days announcements")).isEqualTo(48 * 3600_000L);
+        assertThat(SourceCollector.parseTimeLimitFromRuleHintMs("只看模型发布与重大版本")).isEqualTo(0L);
+        assertThat(SourceCollector.resolveConfiguredMaxAgeMs(mapper.createObjectNode()
+                .put("autoRepostMaxAgeHours", 4)
+                .put("autoRepostRuleHint", "只转发1天内的新信息"))).isEqualTo(4 * 3600_000L);
+        assertThat(SourceCollector.resolveConfiguredMaxAgeMs(mapper.createObjectNode()
+                .put("autoRepostMaxAgeHours", 0)
+                .put("autoRepostRuleHint", "仅转1天内发布"))).isEqualTo(24 * 3600_000L);
+        assertThat(SourceCollector.resolveEffectiveMaxAgeMs(mapper.createObjectNode())).isEqualTo(24 * 3600_000L);
+        assertThat(SourceCollector.resolveEffectiveMaxAgeMs(mapper.createObjectNode()
+                .put("autoRepostMaxAgeHours", 0)
+                .put("autoRepostRuleHint", "仅转4小时内发布"))).isEqualTo(4 * 3600_000L);
+
+        Path fakeCodex = Files.createFile(tempDir.resolve("fake-codex-custom-rule"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxr-xr-x")));
+        MockEnvironment codexEnv = new MockEnvironment()
+                .withProperty(PiAgentViralJudge.CODEX_CLI_PATH_ENV, fakeCodex.toString())
+                .withProperty(PiAgentViralJudge.BACKEND_ENV, "codex");
+
+        List<String> capturedGateStdins = new java.util.concurrent.CopyOnWriteArrayList<>();
+        PiAgentViralJudge judge = new PiAgentViralJudge(mapper, codexEnv, (cmd, stdin, timeout) -> {
+            if (cmd.contains("login") && cmd.contains("status")) {
+                return new PiAgentViralJudge.CliResult(0, "Logged in using ChatGPT", "");
+            }
+            int outIdx = cmd.indexOf("-o");
+            String body;
+            if (cmd.contains("--output-schema")) {
+                capturedGateStdins.add(stdin);
+                if (stdin.contains("candidates")) {
+                    // Account batch gate evaluates 9300002 (GPT-6 model release) and 9300003 (pricing maintenance)
+                    body = """
+                            {"results":[
+                              {"id":"9300002","verdict":"VIRAL_REPOST","viralScore":86,"factScore":90,"trendScore":82,"attentionScore":80,"accountFit":true,"fitScore":90,"eventMagnitude":85,"publicResonance":82,"credibility":92,"category":"MODEL_RELEASE","summary":"GPT-6 权重正式发布","reason":"符合1天内新模型发布规则"},
+                              {"id":"9300003","verdict":"SKIP","viralScore":82,"factScore":88,"trendScore":76,"attentionScore":75,"accountFit":true,"fitScore":85,"eventMagnitude":78,"publicResonance":74,"credibility":90,"category":"MODEL_RELEASE","summary":"定价与维护通知","reason":"非新模型发布，不符自定义规则"}
+                            ]}
+                            """;
+                } else if (stdin.contains("We updated pricing page and server maintenance schedule.")) {
+                    body = "{\"verdict\":\"SKIP\",\"viralScore\":82,\"factScore\":88,\"trendScore\":76,\"attentionScore\":75,\"accountFit\":true,\"fitScore\":85,\"eventMagnitude\":78,\"publicResonance\":74,\"credibility\":90,\"category\":\"MODEL_RELEASE\",\"summary\":\"定价与维护通知\",\"reason\":\"非新模型发布，不符自定义规则\"}";
+                } else {
+                    body = "{\"verdict\":\"VIRAL_REPOST\",\"viralScore\":86,\"factScore\":90,\"trendScore\":82,\"attentionScore\":80,\"accountFit\":true,\"fitScore\":90,\"eventMagnitude\":85,\"publicResonance\":82,\"credibility\":92,\"category\":\"MODEL_RELEASE\",\"summary\":\"GPT-6 权重正式发布\",\"reason\":\"符合1天内新模型发布规则\"}";
+                }
+            } else {
+                body = "🚀 GPT-6 权重刚刚发布。\n\n💡 省流重点：新模型现已开放。";
+            }
+            if (outIdx >= 0 && outIdx + 1 < cmd.size()) {
+                Files.writeString(Path.of(cmd.get(outIdx + 1)), body);
+            }
+            return new PiAgentViralJudge.CliResult(0, body, "");
+        });
+
+        AssistantStore store = new AssistantStore(tempDir.resolve("custom-rule-store"), mapper);
+        TwitterApiIoProvider provider = mock(TwitterApiIoProvider.class);
+        CommunityHubService community = mock(CommunityHubService.class);
+        when(community.longHistoryCandidates()).thenReturn(List.of());
+
+        XOAuthService oauthService = mock(XOAuthService.class);
+        XPublishClient publishClient = mock(XPublishClient.class);
+        when(oauthService.getValidWriteAccessToken("owner-r", false)).thenReturn("write-token-r");
+        when(publishClient.createTweet(eq("write-token-r"), anyString(), eq(List.of()), eq("9300002")))
+                .thenReturn("9930002");
+
+        SourceCollector collector = new SourceCollector(store, provider, community, mapper, clock);
+        AutoRepostService autoRepost = new AutoRepostService(store, collector, judge, oauthService, publishClient, clock);
+        try {
+            long enabledAt = now.minusSeconds(60).toEpochMilli();
+            ObjectNode liveSource = store.tx(tx -> {
+                tx.put("meta", "owner", mapper.createObjectNode().put("bindingSource", "EXPLICIT")
+                        .put("accountId", "owner-r").put("username", "elidlicom"));
+                tx.put("meta", "settings", AssistantWorkflow.settings(tx).put("enabled", true).put("collectionEnabled", true));
+                tx.put("meta", "owner_latest_tweet", mapper.createObjectNode()
+                        .put("accountId", "owner-r").put("username", "elidlicom")
+                        .put("latestTweetAt", now.minusSeconds(120).toEpochMilli())
+                        .put("checkedAt", now.minusSeconds(10).toEpochMilli())
+                        .put("timelineFetchedAt", now.minusSeconds(10).toEpochMilli()));
+                return tx.put("source", "src-r", mapper.createObjectNode()
+                        .put("id", "src-r").put("authorId", "src-r")
+                        .put("username", "openai").put("displayName", "OpenAI")
+                        .put("status", "ACTIVE").put("intervalMinutes", 5)
+                        .put("autoRepostEnabled", true).put("autoRepostEnabledAt", enabledAt)
+                        .put("autoRepostUnlimited", true).put("autoRepostUnlimitedEnabledAt", enabledAt)
+                        .put("autoRepostMaxAgeHours", 24)
+                        .put("autoRepostRuleHint", "只转发1天内发布的新模型，不要其他日常")
+                        .put("autoRepostTextMode", "AI").put("autoRepostMinScore", 70));
+            });
+
+            // 9300001: 26 hours old -> hard-blocked by 24h window with 0 judge calls
+            ObjectNode matExpired = store.tx(tx -> {
+                ObjectNode m = mapper.createObjectNode().put("id", "9300001").put("authorId", "src-r")
+                        .put("username", "openai").put("text", "Old announcement from 26 hours ago.")
+                        .put("textStatus", "TEXT_ONLY").put("kind", "POST")
+                        .put("publishedAt", now.minusSeconds(26 * 3600L).toEpochMilli());
+                AssistantWorkflow.ingest(tx, m);
+                return tx.get("material", "9300001");
+            });
+            // 9300002: 10 hours old (older than enabledAt=-60s, within 24h window) -> backfilled & PUBLISHED
+            ObjectNode matWindowPass = store.tx(tx -> {
+                ObjectNode m = mapper.createObjectNode().put("id", "9300002").put("authorId", "src-r")
+                        .put("username", "openai").put("text", "We just released GPT-6 weights today.")
+                        .put("textStatus", "TEXT_ONLY").put("kind", "POST")
+                        .put("publishedAt", now.minusSeconds(10 * 3600L).toEpochMilli());
+                AssistantWorkflow.ingest(tx, m);
+                return tx.get("material", "9300002");
+            });
+            // 9300003: 5 minutes old -> within window, but custom rule vetoes even under unlimited mode + MODEL_RELEASE
+            ObjectNode matRuleFail = store.tx(tx -> {
+                ObjectNode m = mapper.createObjectNode().put("id", "9300003").put("authorId", "src-r")
+                        .put("username", "openai").put("text", "We updated pricing page and server maintenance schedule.")
+                        .put("textStatus", "TEXT_ONLY").put("kind", "POST")
+                        .put("publishedAt", now.minusSeconds(300L).toEpochMilli());
+                AssistantWorkflow.ingest(tx, m);
+                return tx.get("material", "9300003");
+            });
+
+            autoRepost.processAuthorBatch(liveSource, List.of(matWindowPass, matRuleFail, matExpired));
+
+            assertThat(capturedGateStdins).hasSize(2);
+            assertThat(capturedGateStdins).allSatisfy(stdin -> assertThat(stdin)
+                    .contains("customRepostRule")
+                    .contains("只转发1天内发布的新模型")
+                    .doesNotContain("9300001")
+                    .doesNotContain("\"postText\":\"Old announcement from 26 hours ago.\""));
+
+            verify(publishClient, times(1)).createTweet(eq("write-token-r"), anyString(), eq(List.of()), eq("9300002"));
+            verify(publishClient, never()).createTweet(anyString(), anyString(), anyList(), eq("9300001"));
+            verify(publishClient, never()).createTweet(anyString(), anyString(), anyList(), eq("9300003"));
+            assertThat(store.<ObjectNode>tx(tx -> tx.get("auto_repost", "9300002")).path("status").asText())
+                    .isEqualTo("PUBLISHED");
+            assertThat(store.<ObjectNode>tx(tx -> tx.get("auto_repost", "9300003")).path("status").asText())
+                    .isEqualTo("SKIPPED");
+            assertThat(store.<ObjectNode>tx(tx -> tx.get("auto_repost", "9300001"))).isNull();
+
+            // Previewing expired 9300001 returns SKIP_EXPIRED with zero additional judge invocations
+            int gateCountBeforePreview = capturedGateStdins.size();
+            ObjectNode expiredPreview = autoRepost.previewRepost("openai", mapper.createObjectNode().put("materialId", "9300001"));
+            assertThat(capturedGateStdins).hasSize(gateCountBeforePreview);
+            assertThat(expiredPreview.path("preview").path("decisionCode").asText()).isEqualTo("SKIP_EXPIRED");
+            assertThat(expiredPreview.path("preview").path("wouldAutoRepost").asBoolean()).isFalse();
+
+            // Previewing custom-rule vetoed 9300003 returns SKIP_RULE
+            ObjectNode ruleFailPreview = autoRepost.previewRepost("openai", mapper.createObjectNode()
+                    .put("materialId", "9300003")
+                    .put("forceRegenerate", true));
+            assertThat(ruleFailPreview.path("preview").path("decisionCode").asText()).isEqualTo("SKIP_RULE");
+            assertThat(ruleFailPreview.path("preview").path("wouldAutoRepost").asBoolean()).isFalse();
+
+            // Untouched default source (no autoRepostMaxAgeHours, no rule) strictly enforces 1-day (24h) cap
+            // and never triggers 30-day archive fallback during active-hour idle patrol (+2h past last quote).
+            Instant patrolNow = now.plusSeconds(2 * 3600L);
+            store.tx(tx -> {
+                tx.put("meta", "owner_latest_tweet", mapper.createObjectNode()
+                        .put("accountId", "owner-r").put("username", "elidlicom")
+                        .put("latestTweetAt", now.toEpochMilli())
+                        .put("checkedAt", patrolNow.toEpochMilli())
+                        .put("timelineFetchedAt", patrolNow.toEpochMilli()));
+                tx.put("source", "src-default", mapper.createObjectNode()
+                        .put("id", "src-default").put("authorId", "src-default")
+                        .put("username", "default_src").put("displayName", "DefaultSrc")
+                        .put("status", "ACTIVE").put("intervalMinutes", 5)
+                        .put("autoRepostEnabled", true)
+                        .put("autoRepostEnabledAt", patrolNow.minusSeconds(30 * 3600L).toEpochMilli())
+                        .put("autoRepostTextMode", "AI").put("autoRepostMinScore", 70));
+                ObjectNode staleMat = mapper.createObjectNode().put("id", "9300099").put("authorId", "src-default")
+                        .put("username", "default_src").put("text", "Old post 26h ago from default source.")
+                        .put("textStatus", "TEXT_ONLY").put("kind", "POST")
+                        .put("publishedAt", patrolNow.minusSeconds(26 * 3600L).toEpochMilli());
+                AssistantWorkflow.ingest(tx, staleMat);
+                return null;
+            });
+            AutoRepostService patrolSvc = new AutoRepostService(
+                    store, collector, judge, oauthService, publishClient, Clock.fixed(patrolNow, shanghai));
+            try {
+                int gateCountBeforeDefaultPreview = capturedGateStdins.size();
+                ObjectNode defaultExpiredPreview = patrolSvc.previewRepost("default_src", mapper.createObjectNode().put("materialId", "9300099"));
+                assertThat(capturedGateStdins).hasSize(gateCountBeforeDefaultPreview);
+                assertThat(defaultExpiredPreview.path("preview").path("decisionCode").asText()).isEqualTo("SKIP_EXPIRED");
+                ObjectNode patrolOut = patrolSvc.runOwnerIdleRepostPatrol();
+                assertThat(patrolOut.path("status").asText()).isEqualTo("NO_ELIGIBLE_CANDIDATE");
+                assertThat(patrolOut.path("reason").asText()).isNotEqualTo("ALL_REPOST_SOURCES_IN_16H_LOCK");
+            } finally {
+                patrolSvc.shutdown();
+            }
         } finally {
             autoRepost.shutdown();
             collector.stop();

@@ -389,6 +389,7 @@ class AutoPublicationReliabilityTest {
         store.tx(tx -> { tx.cacheRewriteMaterial(original, ""); return null; });
         when(judge.evaluate(any())).thenReturn(qualifyingQuote("ROUTINE", "Eligible original."));
         when(publisher.createTweet(anyString(), anyString(), anyList(), eq(TARGET))).thenReturn("90999");
+        put("source", "7", get("source", "7").put("autoRepostMaxAgeHours", -1));
         var result = service.runOwnerIdleRepostPatrol();
         assertEquals(TARGET, result.path("materialId").asText());
         assertEquals("PUBLISHED", result.path("status").asText());
@@ -597,6 +598,7 @@ class AutoPublicationReliabilityTest {
 
     @Test void patrolRetryRetainsItsSixteenHourSourceLockEvenForARelease() {
         String id = "9811";
+        put("source", "7", get("source", "7").put("autoRepostMaxAgeHours", 48));
         put("material", id, sourcePost(id, "7", "source", clock.millis() - 60_000L));
         when(judge.evaluate(any())).thenReturn(qualifyingQuote("MODEL_RELEASE", "Important model release."));
         when(publisher.createTweet(anyString(), anyString(), anyList(), eq(id)))
@@ -640,6 +642,7 @@ class AutoPublicationReliabilityTest {
 
     @Test void theRecentRepostFallbackCanClaimAnArchiveOnlyOriginal() {
         String id = "9812";
+        put("source", "7", get("source", "7").put("autoRepostMaxAgeHours", -1));
         var archived = sourcePost(id, "7", "source", clock.millis() - Duration.ofDays(9).toMillis());
         store.tx(tx -> { tx.cacheRewriteMaterial(archived, "archive-topic"); return null; });
         assertNull(get("material", id));
@@ -1688,7 +1691,7 @@ class AutoPublicationReliabilityTest {
         for (String status : List.of("SENDING","UNCERTAIN","RETRY_QUEUED","EVALUATING","FAILED","PUBLISHED"))
             assertNotNull(get("auto_repost",status), status);
         assertNull(get("auto_repost",TARGET));
-        put("source","7",object().put("authorId","7").put("username","source").put("status","ACTIVE").put("autoRepostEnabled",true));
+        put("source","7",object().put("authorId","7").put("username","source").put("status","ACTIVE").put("autoRepostEnabled",true).put("autoRepostMaxAgeHours",-1));
         put("material",TARGET,object().put("kind","POST").put("authorId","7").put("username","source").put("publishedAt",old)
                 .put("text","Archived source ready for the patrol review with enough detail."));
         service.runOwnerIdleRepostPatrol();
