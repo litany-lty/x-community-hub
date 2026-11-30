@@ -44,6 +44,7 @@ public class AutoRepostService {
     static final int MAX_PENDING_AUTO_REPOST_RETRIES = 2;
     static final int MAX_DEFERRED_PENDING_EVAL_ITEMS = 12;
     private static final long OWNER_TIMELINE_MAX_AGE_MS = 5L * 60_000L;
+    private static final long UNLIMITED_DEDUP_TIMELINE_MAX_AGE_MS = 60_000L;
     static final long RECENT_REPOST_FALLBACK_MAX_AGE_MS = 30L * 24L * 60L * 60_000L;
     static final long REWRITE_MAX_AGE_MS = 30L * 24L * 60L * 60_000L;
     public static final long SAME_AUTHOR_COOLDOWN_MS = 16L * 60L * 60_000L;
@@ -3218,9 +3219,23 @@ public class AutoRepostService {
     }
 
     private static boolean recentOwnerTimelineCheck(AssistantStore.Tx tx, String ownerId, String username, long now) {
+        return recentOwnerTimelineCheck(tx, ownerId, username, now, OWNER_TIMELINE_MAX_AGE_MS, false);
+    }
+
+    private static boolean recentOwnerTimelineCheck(
+            AssistantStore.Tx tx,
+            String ownerId,
+            String username,
+            long now,
+            long maxAgeMs,
+            boolean requireRemoteFetch
+    ) {
         var observed = latestOwnerObservation(tx, ownerId);
-        long at = observed == null ? 0L : observed.path("checkedAt").asLong();
-        return at > 0L && now >= at && now - at < OWNER_TIMELINE_MAX_AGE_MS
+        if (observed == null) return false;
+        long at = requireRemoteFetch
+                ? observed.path("timelineFetchedAt").asLong(0L)
+                : observed.path("checkedAt").asLong(0L);
+        return at > 0L && now >= at && now - at < maxAgeMs
                 && username.replaceFirst("^@+", "").equalsIgnoreCase(observed.path("username").asText());
     }
 
@@ -3235,8 +3250,9 @@ public class AutoRepostService {
                         || !username.equalsIgnoreCase(owner.path("username").asText("").replaceFirst("^@+", ""))) return -1L;
                 ObjectNode prev = latestOwnerObservation(tx, ownerId);
                 long latest = prev == null ? observed : Math.max(observed, prev.path("latestTweetAt").asLong());
+                long checkedNow = clock.millis();
                 tx.put("meta", "owner_latest_tweet", object().put("accountId", ownerId).put("username", username)
-                        .put("latestTweetAt", latest).put("checkedAt", clock.millis()));
+                        .put("latestTweetAt", latest).put("checkedAt", checkedNow).put("timelineFetchedAt", checkedNow));
                 return latest;
             });
         } catch (RuntimeException ex) {
@@ -3251,10 +3267,15 @@ public class AutoRepostService {
             if (owner == null || !ownerId.equals(owner.path("accountId").asText())) return 0L;
             ObjectNode prev = latestOwnerObservation(tx, ownerId);
             long merged = prev == null ? publishedAtMs : Math.max(publishedAtMs, prev.path("latestTweetAt").asLong(0L));
-            tx.put("meta", "owner_latest_tweet", object()
+            ObjectNode observation = object()
                     .put("accountId", ownerId).put("username", username)
                     .put("latestTweetAt", merged)
-                    .put("checkedAt", publishedAtMs));
+                    .put("checkedAt", publishedAtMs);
+            long prevFetchedAt = prev == null ? 0L : prev.path("timelineFetchedAt").asLong(0L);
+            if (prevFetchedAt > 0L) {
+                observation.put("timelineFetchedAt", prevFetchedAt);
+            }
+            tx.put("meta", "owner_latest_tweet", observation);
             ObjectNode settings = AssistantWorkflow.settings(tx);
             return resolveEffectiveOwnerGapMs(settings, merged);
         });
@@ -5055,8 +5076,15 @@ public class AutoRepostService {
 
         // Fail-closed checkpoint before POST /2/tweets so uncertain responses are never double-sent.
         boolean unlimited = store.tx(tx -> isUnlimitedRepostRecord(tx, tx.get("auto_repost", materialId)));
-        if (!unlimited && !store.tx(tx -> recentOwnerTimelineCheck(tx, ownerId, ownerUsername, clock.millis())))
+        if (unlimited) {
+            if (!store.tx(tx -> recentOwnerTimelineCheck(
+                    tx, ownerId, ownerUsername, clock.millis(), UNLIMITED_DEDUP_TIMELINE_MAX_AGE_MS, true))) {
+                // Best-effort refresh to catch recent manual quotes on X; transient failures never block unlimited dispatch.
+                refreshOwnerTimeline(ownerId, ownerUsername.replaceFirst("^@+", ""));
+            }
+        } else if (!store.tx(tx -> recentOwnerTimelineCheck(tx, ownerId, ownerUsername, clock.millis()))) {
             refreshOwnerTimeline(ownerId, ownerUsername.replaceFirst("^@+", ""));
+        }
         record QuoteDispatchTarget(String quoteTweetId, String quoteTweetUrl, boolean exemptAuthor) { }
         QuoteDispatchTarget dispatchTarget = store.tx(tx -> {
             ObjectNode rec = authorizedRepostAtStage(tx, materialId, ownerId, "EVALUATING");

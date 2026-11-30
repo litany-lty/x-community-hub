@@ -2625,4 +2625,114 @@ class AutoRepostAndTierTest {
             collector.stop();
         }
     }
+
+    @Test
+    void unlimitedModeBestEffortOwnerTimelineRefreshBlocksManualQuoteAndNeverBlocksOnFailure() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        ZoneId shanghai = ZoneId.of("Asia/Shanghai");
+        Instant now = ZonedDateTime.of(2026, 12, 1, 15, 0, 0, 0, shanghai).toInstant();
+        Clock clock = Clock.fixed(now, shanghai);
+
+        Path fakeCodex = Files.createFile(tempDir.resolve("fake-codex-unlim-dedup"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxr-xr-x")));
+        MockEnvironment codexEnv = new MockEnvironment()
+                .withProperty(PiAgentViralJudge.CODEX_CLI_PATH_ENV, fakeCodex.toString())
+                .withProperty(PiAgentViralJudge.BACKEND_ENV, "codex");
+        PiAgentViralJudge judge = new PiAgentViralJudge(mapper, codexEnv, (cmd, stdin, timeout) -> {
+            if (cmd.contains("login") && cmd.contains("status")) {
+                return new PiAgentViralJudge.CliResult(0, "Logged in using ChatGPT", "");
+            }
+            int outIdx = cmd.indexOf("-o");
+            String body = cmd.contains("--output-schema")
+                    ? "{\"verdict\":\"VIRAL_REPOST\",\"viralScore\":85,\"factScore\":90,\"trendScore\":80,\"attentionScore\":75,\"accountFit\":true,\"fitScore\":90,\"eventMagnitude\":85,\"publicResonance\":80,\"credibility\":92,\"category\":\"MODEL_RELEASE\",\"summary\":\"新模型正式发布\",\"reason\":\"模型发布通知\"}"
+                    : "🎉 刚看到新模型正式上线。\n\n💡 省流重点：权重与接口已同步开放。";
+            if (outIdx >= 0 && outIdx + 1 < cmd.size()) {
+                Files.writeString(Path.of(cmd.get(outIdx + 1)), body);
+            }
+            return new PiAgentViralJudge.CliResult(0, body, "");
+        });
+
+        AssistantStore store = new AssistantStore(tempDir.resolve("unlim-dedup-store"), mapper);
+        TwitterApiIoProvider provider = mock(TwitterApiIoProvider.class);
+        CommunityHubService community = mock(CommunityHubService.class);
+        when(community.longHistoryCandidates()).thenReturn(List.of());
+
+        XUserSummary ownerSummary = new XUserSummary("owner-d", "elidlicom", "Author", "", "", false, 0, 0, 0, "");
+        when(provider.fetchTextPostsPage(eq("elidlicom"), eq("owner-d"), eq(""), eq(20), any()))
+                // Scenario A: returns owner timeline containing manual quote of 9200001
+                .thenReturn(new TextPostPage(ownerSummary, List.of(
+                        new TextPost("9910001", "owner-d", "elidlicom", now.minusSeconds(20), TweetKind.QUOTE,
+                                "手动先转了一发", "9200001", "src-d", "anthropic", "Claude 5 released",
+                                "", "", "", "", "手动先转了一发",
+                                "FULL", "FULL", "NOT_PRESENT", "TEXT_ONLY", false,
+                                "https://x.com/elidlicom/status/9910001", "", false, false, "ROW_ID_VERIFIED",
+                                100L, 5L, 0L, 1L, 0L)
+                ), "", true))
+                // Scenario B: upstream failure when refreshing owner timeline
+                .thenThrow(new com.xops.hub.provider.XDataProviderException(502, "upstream unavailable"));
+
+        XOAuthService oauthService = mock(XOAuthService.class);
+        XPublishClient publishClient = mock(XPublishClient.class);
+        when(oauthService.getValidWriteAccessToken("owner-d", false)).thenReturn("write-token-d");
+        when(publishClient.createTweet(eq("write-token-d"), anyString(), eq(List.of()), eq("9200002")))
+                .thenReturn("9920002");
+
+        SourceCollector collector = new SourceCollector(store, provider, community, mapper, clock);
+        AutoRepostService autoRepost = new AutoRepostService(store, collector, judge, oauthService, publishClient, clock);
+        try {
+            long enabledAt = now.minusSeconds(300).toEpochMilli();
+            ObjectNode liveSource = store.tx(tx -> {
+                tx.put("meta", "owner", mapper.createObjectNode().put("bindingSource", "EXPLICIT")
+                        .put("accountId", "owner-d").put("username", "elidlicom"));
+                tx.put("meta", "settings", AssistantWorkflow.settings(tx).put("enabled", true).put("collectionEnabled", true));
+                tx.put("meta", "owner_latest_tweet", mapper.createObjectNode()
+                        .put("accountId", "owner-d").put("username", "elidlicom")
+                        .put("latestTweetAt", now.minusSeconds(120).toEpochMilli())
+                        .put("checkedAt", now.minusSeconds(10).toEpochMilli())); // no timelineFetchedAt yet
+                return tx.put("source", "src-d", mapper.createObjectNode()
+                        .put("id", "src-d").put("authorId", "src-d")
+                        .put("username", "anthropic").put("displayName", "Anthropic")
+                        .put("status", "ACTIVE").put("intervalMinutes", 5)
+                        .put("autoRepostEnabled", true).put("autoRepostEnabledAt", enabledAt)
+                        .put("autoRepostUnlimited", true).put("autoRepostUnlimitedEnabledAt", enabledAt)
+                        .put("autoRepostTextMode", "AI").put("autoRepostMinScore", 70));
+            });
+
+            ObjectNode matManual = store.tx(tx -> {
+                ObjectNode m = mapper.createObjectNode().put("id", "9200001").put("authorId", "src-d")
+                        .put("username", "anthropic").put("text", "Introducing Claude 5 release today.")
+                        .put("textStatus", "TEXT_ONLY").put("kind", "POST").put("publishedAt", now.minusSeconds(40).toEpochMilli());
+                AssistantWorkflow.ingest(tx, m);
+                return tx.get("material", "9200001");
+            });
+
+            // Scenario A: best-effort refresh detects manual quote 9200001 and blocks automatic quote
+            autoRepost.processAuthorBatch(liveSource, List.of(matManual));
+            verify(publishClient, never()).createTweet(anyString(), anyString(), anyList(), eq("9200001"));
+            assertThat(store.<ObjectNode>tx(tx -> tx.get("auto_repost", "9200001")).path("status").asText())
+                    .isEqualTo("SKIPPED_DUPLICATE");
+
+            // Scenario B: move timelineFetchedAt > 1 minute ago so Scenario B triggers refresh & fails, yet send still succeeds
+            store.tx(tx -> {
+                ObjectNode obs = tx.get("meta", "owner_latest_tweet").deepCopy()
+                        .put("timelineFetchedAt", now.minusSeconds(120).toEpochMilli());
+                return tx.put("meta", "owner_latest_tweet", obs);
+            });
+            ObjectNode matFresh = store.tx(tx -> {
+                ObjectNode m = mapper.createObjectNode().put("id", "9200002").put("authorId", "src-d")
+                        .put("username", "anthropic").put("text", "Introducing Claude 5 Code CLI weights today.")
+                        .put("textStatus", "TEXT_ONLY").put("kind", "POST").put("publishedAt", now.minusSeconds(10).toEpochMilli());
+                AssistantWorkflow.ingest(tx, m);
+                return tx.get("material", "9200002");
+            });
+
+            autoRepost.processAuthorBatch(liveSource, List.of(matFresh));
+            verify(publishClient, times(1)).createTweet(eq("write-token-d"), anyString(), eq(List.of()), eq("9200002"));
+            assertThat(store.<ObjectNode>tx(tx -> tx.get("auto_repost", "9200002")).path("status").asText())
+                    .isEqualTo("PUBLISHED");
+        } finally {
+            autoRepost.shutdown();
+            collector.stop();
+        }
+    }
 }
