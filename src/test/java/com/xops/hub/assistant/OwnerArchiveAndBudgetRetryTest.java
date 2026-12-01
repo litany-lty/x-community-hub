@@ -516,4 +516,137 @@ class OwnerArchiveAndBudgetRetryTest {
             auto.shutdown();
         }
     }
+
+    @Test
+    void terminalAutoRetryOutcomesClearAutoRetryAtAndNeverFreezePatrol() {
+        var now = new AtomicLong(Instant.parse("2026-11-29T17:00:00Z").toEpochMilli()); // 01:00 CST (active window)
+        var clock = mock(Clock.class);
+        when(clock.millis()).thenAnswer(call -> now.get());
+        when(clock.instant()).thenAnswer(call -> Instant.ofEpochMilli(now.get()));
+
+        var store = new AssistantStore(dir.resolve("retry-clear"), mapper);
+        var collector = mock(SourceCollector.class);
+        when(collector.fetchLatestAccountPostEpochMs("elidlicom", "42"))
+                .thenAnswer(call -> now.get() - 3L * 3600_000L);
+        var judge = mock(PiAgentViralJudge.class);
+        when(judge.evaluate(org.mockito.ArgumentMatchers.argThat(in -> in != null && in.postText().contains("M-9101"))))
+                .thenThrow(new RuntimeException("judge temporary failure"));
+        when(judge.evaluate(org.mockito.ArgumentMatchers.argThat(in -> in != null && in.postText().contains("M-9102"))))
+                .thenReturn(new PiAgentViralJudge.ViralJudgment(false, 40, false, 40, 40, 40, 40,
+                        "LOW_SIGNAL", "Low", "Not worth reposting", ""));
+        when(judge.evaluate(org.mockito.ArgumentMatchers.argThat(in -> in != null && in.postText().contains("M-9103"))))
+                .thenReturn(new PiAgentViralJudge.ViralJudgment(true, 92, true, 90, 90, 90, 90,
+                        "FEATURE_UPDATE", "Update", "High signal", "Clean fresh quote for 9103!"));
+
+        var oauth = mock(XOAuthService.class);
+        when(oauth.getValidWriteAccessToken("42", false)).thenReturn("token");
+        var publish = mock(XPublishClient.class);
+        when(publish.createTweet("token", "Clean fresh quote for 9103!", List.of(), "9103")).thenReturn("99103");
+
+        store.tx(tx -> {
+            tx.put("meta", "owner", mapper.createObjectNode()
+                    .put("bindingSource", "EXPLICIT").put("accountId", "42").put("username", "elidlicom"));
+            tx.put("source", "7", mapper.createObjectNode()
+                    .put("authorId", "7").put("username", "sourceA")
+                    .put("status", "ACTIVE").put("autoRepostEnabled", true));
+            tx.put("source", "8", mapper.createObjectNode()
+                    .put("authorId", "8").put("username", "sourceB")
+                    .put("status", "ACTIVE").put("autoRepostEnabled", true));
+            for (String id : List.of("9101", "9102")) {
+                tx.put("material", id, mapper.createObjectNode()
+                        .put("id", id).put("authorId", "7").put("username", "sourceA")
+                        .put("kind", "POST").put("text", "Release update M-" + id + " with verified benchmark details.")
+                        .put("publishedAt", now.get() - 35 * 60_000L));
+            }
+            tx.put("material", "9103", mapper.createObjectNode()
+                    .put("id", "9103").put("authorId", "8").put("username", "sourceB")
+                    .put("kind", "POST").put("text", "Release update M-9103 with verified benchmark details.")
+                    .put("publishedAt", now.get() - 10 * 60_000L));
+            for (String id : List.of("9101", "9102")) {
+                tx.put("auto_repost", id, mapper.createObjectNode()
+                        .put("materialId", id).put("authorId", "7").put("username", "sourceA")
+                        .put("status", "FAILED").put("budgetDeferred", true)
+                        .put("autoRetryAt", now.get() - 1_000L)
+                        .put("createdAt", now.get() - 10 * 60_000L));
+            }
+            return null;
+        });
+
+        var auto = new AutoRepostService(store, collector, judge, oauth, publish, clock);
+        try {
+            assertThat(auto.countPendingAutoRepostRetries()).isEqualTo(2);
+            ReflectionTestUtils.invokeMethod(auto, "runAutomaticRepostRetry", "9101");
+            ReflectionTestUtils.invokeMethod(auto, "runAutomaticRepostRetry", "9102");
+
+            var rec1 = store.tx(tx -> tx.get("auto_repost", "9101"));
+            var rec2 = store.tx(tx -> tx.get("auto_repost", "9102"));
+            assertThat(rec1.path("status").asText()).isEqualTo("JUDGE_FAILED");
+            assertThat(rec1.path("autoRetryAt").asLong(0L)).isZero();
+            assertThat(rec2.path("status").asText()).isEqualTo("SKIPPED");
+            assertThat(rec2.path("autoRetryAt").asLong(0L)).isZero();
+            assertThat(auto.countPendingAutoRepostRetries()).isZero();
+
+            var patrol = auto.runOwnerIdleRepostPatrol();
+            assertThat(patrol.path("status").asText()).isEqualTo("PUBLISHED");
+            assertThat(patrol.path("materialId").asText()).isEqualTo("9103");
+        } finally {
+            auto.shutdown();
+        }
+    }
+
+    @Test
+    void reconcileAutoRepostBacklogScrubsLegacyDirtyTerminalRetryFields() {
+        var now = new AtomicLong(Instant.parse("2026-11-29T17:00:00Z").toEpochMilli()); // 01:00 CST (active window)
+        var clock = mock(Clock.class);
+        when(clock.millis()).thenAnswer(call -> now.get());
+        when(clock.instant()).thenAnswer(call -> Instant.ofEpochMilli(now.get()));
+
+        var store = new AssistantStore(dir.resolve("retry-scrub"), mapper);
+        var collector = mock(SourceCollector.class);
+        when(collector.fetchLatestAccountPostEpochMs("elidlicom", "42"))
+                .thenAnswer(call -> now.get() - 3L * 3600_000L);
+        var judge = mock(PiAgentViralJudge.class);
+        when(judge.evaluate(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(new PiAgentViralJudge.ViralJudgment(true, 93, true, 90, 90, 90, 90,
+                        "FEATURE_UPDATE", "Update", "High signal", "Clean fresh quote for 9203!"));
+        var oauth = mock(XOAuthService.class);
+        when(oauth.getValidWriteAccessToken("42", false)).thenReturn("token");
+        var publish = mock(XPublishClient.class);
+        when(publish.createTweet("token", "Clean fresh quote for 9203!", List.of(), "9203")).thenReturn("99203");
+
+        store.tx(tx -> {
+            tx.put("meta", "owner", mapper.createObjectNode()
+                    .put("bindingSource", "EXPLICIT").put("accountId", "42").put("username", "elidlicom"));
+            tx.put("source", "7", mapper.createObjectNode()
+                    .put("authorId", "7").put("username", "sourceA")
+                    .put("status", "ACTIVE").put("autoRepostEnabled", true));
+            // Legacy dirty terminal rows retaining stale autoRetryAt
+            tx.put("auto_repost", "9201", mapper.createObjectNode()
+                    .put("materialId", "9201").put("authorId", "7").put("username", "sourceA")
+                    .put("status", "JUDGE_FAILED").put("autoRetryAt", now.get() - 5_000L));
+            tx.put("auto_repost", "9202", mapper.createObjectNode()
+                    .put("materialId", "9202").put("authorId", "7").put("username", "sourceA")
+                    .put("status", "SKIPPED_LIMIT").put("autoRetryAt", now.get() - 5_000L));
+            tx.put("material", "9203", mapper.createObjectNode()
+                    .put("id", "9203").put("authorId", "7").put("username", "sourceA")
+                    .put("kind", "POST").put("text", "Fresh release announcement 9203 with concrete details.")
+                    .put("publishedAt", now.get() - 20 * 60_000L));
+            return null;
+        });
+
+        var auto = new AutoRepostService(store, collector, judge, oauth, publish, clock);
+        try {
+            assertThat(auto.countPendingAutoRepostRetries()).isZero();
+            int cleaned = auto.reconcileAutoRepostBacklog(now.get());
+            assertThat(cleaned).isEqualTo(2);
+            assertThat(store.tx(tx -> tx.get("auto_repost", "9201")).path("autoRetryAt").asLong(0L)).isZero();
+            assertThat(store.tx(tx -> tx.get("auto_repost", "9202")).path("autoRetryAt").asLong(0L)).isZero();
+
+            var patrol = auto.runOwnerIdleRepostPatrol();
+            assertThat(patrol.path("status").asText()).isEqualTo("PUBLISHED");
+            assertThat(patrol.path("materialId").asText()).isEqualTo("9203");
+        } finally {
+            auto.shutdown();
+        }
+    }
 }

@@ -73,6 +73,8 @@ public class TwitterApiIoProvider {
     // Stop the free phase before the existing sync deadline so the paid request can be admitted.
     private static final long PAID_FALLBACK_RESERVE_MS = 1500;
     private static final int MAX_STREAM_PAGES_PER_BATCH = 32;
+    private static final int POST_DETAIL_BATCH_SIZE = 50;
+    private static final int MAX_ARCHIVE_LOOKUPS = POST_DETAIL_BATCH_SIZE / 2;
 
     private static final class KeyPacer {
         long nextAllowedAtMs = 0L;
@@ -998,6 +1000,20 @@ public class TwitterApiIoProvider {
             boolean pureFree,
             boolean skipInbound
     ) {
+        return syncSilentStreams(username, previous, maxPagesPerStream, expectedAccountId, pureFree,
+                skipInbound ? SilentStreams.TIMELINE : SilentStreams.BOTH);
+    }
+
+    public SyncOutcome syncFreeInboundHistoryStep(String username, AccountStore.StoredAccount previous,
+            int maxPagesPerStream, String expectedAccountId) {
+        return syncSilentStreams(username, previous, maxPagesPerStream, expectedAccountId, true, SilentStreams.INBOUND);
+    }
+
+    private enum SilentStreams { TIMELINE, INBOUND, BOTH }
+
+    private SyncOutcome syncSilentStreams(String username, AccountStore.StoredAccount previous, int maxPagesPerStream,
+            String expectedAccountId, boolean pureFree, SilentStreams streams) {
+        boolean skipInbound = streams == SilentStreams.TIMELINE;
         AccountStore.StoredAccount existing = AccountStore.verifiedCoverageBase(previous);
         String rawKey = properties.getTwitterapiIoKey();
         String apiKey = pureFree ? "" : (rawKey == null ? "" : rawKey.trim());
@@ -1049,10 +1065,12 @@ public class TwitterApiIoProvider {
         long headTo = syncTo.getEpochSecond();
         List<long[]> tweetCoverage = warmExisting ? existing.tweetCoverage() : List.of();
         List<long[]> inboundCoverage = warmExisting ? existing.inboundCoverage() : List.of();
-        boolean missingTweetRanges = !AccountStore.missingRanges(tweetCoverage, cutoff30.getEpochSecond(), headTo).isEmpty();
+        boolean missingTweetRanges = streams != SilentStreams.INBOUND
+                && !AccountStore.missingRanges(tweetCoverage, cutoff30.getEpochSecond(), headTo).isEmpty();
         boolean missingInboundRanges = !skipInbound
                 && !AccountStore.missingRanges(inboundCoverage, cutoff30.getEpochSecond(), headTo).isEmpty();
         if (!missingTweetRanges && !missingInboundRanges) {
+            if (streams == SilentStreams.INBOUND) return new SyncOutcome(existing, false, false, true, 0);
             Instant joinedAt = ownerFullHistory ? parseAccountJoinedInstant(profile.joinedDate()) : null;
             long earliestTweetCov = AccountStore.contiguousFrom(tweetCoverage, headTo);
             if (joinedAt != null && warmExisting
@@ -1063,8 +1081,6 @@ public class TwitterApiIoProvider {
                         joinedAt.getEpochSecond(),
                         earliestTweetCov - Duration.ofDays(14).getSeconds()
                 ));
-            } else {
-                return new SyncOutcome(existing, false, false, true, 0);
             }
         }
 
@@ -1074,15 +1090,19 @@ public class TwitterApiIoProvider {
         boolean allowOwnNativeHead = staleHead || fxTwitterClient.isSearchCircuitOpen();
         AtomicBoolean silentTweetsDegraded = new AtomicBoolean(false);
         AtomicBoolean silentInboundDegraded = new AtomicBoolean(false);
-        CompletableFuture<StreamFill> tweetsF = startTweetsFillAsync(
+        CompletableFuture<StreamFill> tweetsF = streams == SilentStreams.INBOUND
+                ? CompletableFuture.completedFuture(StreamFill.empty()) : startTweetsFillAsync(
                 baseUrl, searchRoots, encodedUser, profile, tweetCoverage, targetCutoff, lowerFloor, headTo,
                 allowOwnNativeHead, false, apiKey, pacer, pageBudget, deadline, silentTweetsDegraded);
         CompletableFuture<StreamFill> inboundF = skipInbound
-                ? CompletableFuture.completedFuture(new StreamFill(List.of(), List.of(), 0, Map.of()))
+                ? CompletableFuture.completedFuture(StreamFill.empty())
                 : startInboundFillAsync(
                         baseUrl, searchRoots, encodedUser, profile.username(), profile.id(), inboundCoverage, targetCutoff, lowerFloor, headTo,
                         allowNativeHead, false, apiKey, pacer, pageBudget, deadline, silentInboundDegraded);
-        CompletableFuture.allOf(tweetsF, inboundF).join();
+        AtomicBoolean detailsDegraded = new AtomicBoolean(false);
+        var detailsF = streams == SilentStreams.INBOUND ? CompletableFuture.completedFuture(DailyMetricRefreshResult.empty())
+                : refreshPostDetailsAsync(baseUrl, existing, profile, syncTo, List.of(), apiKey, pacer, deadline, detailsDegraded);
+        CompletableFuture.allOf(tweetsF, inboundF, detailsF).join();
         if (silentTweetsDegraded.get() || (!skipInbound && silentInboundDegraded.get())) {
             degraded.set(true);
         }
@@ -1091,12 +1111,19 @@ public class TwitterApiIoProvider {
 
         List<RawTweet> newTweets = new ArrayList<>(tweets.items().size());
         tweets.items().forEach(o -> newTweets.add((RawTweet) o));
+        DailyMetricRefreshResult details = detailsF.join();
+        Map<String, Long> observedAt = new HashMap<>(tweets.metricsObservedAt());
+        for (RawTweet recovered : details.refreshedTweets()) {
+            if (observedAt.putIfAbsent(recovered.id(), details.observedAtById().get(recovered.id())) == null) {
+                newTweets.add(recovered);
+            }
+        }
         List<InboundInteraction> newInbound = new ArrayList<>(inbound.items().size());
         inbound.items().forEach(o -> newInbound.add((InboundInteraction) o));
 
         AccountStore.StoredAccount merged = AccountStore.merge(
                 existing, profile, syncTo, newTweets, newInbound, tweets.coverage(), inbound.coverage(), null,
-                tweets.metricsObservedAt(), retainsOwnerHistory(profile.username(), profile.id()));
+                observedAt, retainsOwnerHistory(profile.username(), profile.id()));
         if (pureFree && fxTwitterClient.isSearchCircuitOpen()
                 && ((missingTweetRanges && !AccountStore.missingRanges(merged.tweetCoverage(), cutoff30.getEpochSecond(), headTo).isEmpty())
                     || (!skipInbound && missingInboundRanges
@@ -1109,7 +1136,8 @@ public class TwitterApiIoProvider {
                 .anyMatch(r -> !AccountStore.missingRanges(inboundCoverage, r[0], r[1]).isEmpty())
                 || !newTweets.isEmpty() || !newInbound.isEmpty()
                 || !tweets.metricsObservedAt().isEmpty();
-        return new SyncOutcome(merged, progressed, degraded.get(), true, tweets.pages() + inbound.pages());
+        return new SyncOutcome(progressed ? merged : existing, progressed, degraded.get() || detailsDegraded.get(),
+                true, tweets.pages() + inbound.pages());
     }
 
     public SyncOutcome syncStoreByHours(
@@ -1394,7 +1422,13 @@ public class TwitterApiIoProvider {
                         : CompletableFuture.completedFuture(apiKey.isBlank() && profile.followersCount() > 0
                                 ? new PagedUserResult(List.of(), Set.of(), true, true) : null);
 
-                CompletableFuture.allOf(tweetsF, inboundF, followingsF, followersF).join();
+                AtomicBoolean detailsDegraded = new AtomicBoolean(false);
+                var detailsF = lightweightDailyOnly
+                        ? refreshPostDetailsAsync(baseUrl, existing, profile, syncTo, List.of(), apiKey, pacer, deadline, detailsDegraded)
+                        : CompletableFuture.completedFuture(DailyMetricRefreshResult.empty());
+                CompletableFuture.allOf(tweetsF, inboundF, followingsF, followersF, detailsF).join();
+                parallelDailyMetrics = detailsF.join();
+                if (detailsDegraded.get()) degraded.set(true);
                 if (tweetsDegraded.get() || inboundDegraded.get() || (!lightweightDailyOnly
                         && (graphDegraded.get() || (apiKey.isBlank() && (profile.followingCount() > 0 || profile.followersCount() > 0))))) {
                     degraded.set(true);
@@ -1545,7 +1579,7 @@ public class TwitterApiIoProvider {
                         .toList();
                 if (!replyCheckIds.isEmpty()) {
                     DailyMetricRefreshResult replySweep = fetchTweetBatchChunksAsync(
-                            baseUrl, existing, replyCheckIds, apiKey, pacer, deadline, degraded).join();
+                            baseUrl, existing, replyCheckIds, Map.of(), apiKey, pacer, deadline, degraded).join();
                     confirmedDeletedIds.addAll(replySweep.confirmedDeletedIds());
                     extraUsers.putAll(replySweep.extraUsers());
                     for (RawTweet rt : replySweep.refreshedTweets()) {
@@ -1867,19 +1901,34 @@ public class TwitterApiIoProvider {
                 .sorted(java.util.Comparator.comparingLong(AccountStore.StoredTweet::metricsAttemptedAt)
                         .thenComparingInt(t -> !t.unavailableMetrics().isEmpty()
                                 && ((t.kind() == 'P' && (t.flags() & 4) == 0) || t.kind() == 'Q') ? 0 : 1))
-                .limit(50)
+                .limit(POST_DETAIL_BATCH_SIZE)
                 .map(AccountStore.StoredTweet::id)
                 .toList();
-        if (candidateIds.isEmpty()) {
-            return CompletableFuture.completedFuture(DailyMetricRefreshResult.empty());
-        }
-        return fetchTweetBatchChunksAsync(baseUrl, existing, candidateIds, apiKey, pacer, deadline, degraded);
+        return refreshPostDetailsAsync(baseUrl, existing, existing.profile(), syncTo, candidateIds, apiKey, pacer, deadline, degraded);
+    }
+
+    private CompletableFuture<DailyMetricRefreshResult> refreshPostDetailsAsync(String baseUrl,
+            AccountStore.StoredAccount existing, XUserSummary profile, Instant syncTo, List<String> metricIds, String apiKey,
+            KeyPacer pacer, Instant deadline, AtomicBoolean degraded) {
+        Map<String, Long> archived = ownerStore == null ? Map.of()
+                : ownerStore.tx(tx -> tx.missingReportPosts(profile.id(), existing == null ? List.of()
+                                : existing.tweets().stream().map(AccountStore.StoredTweet::id).toList(),
+                        syncTo.minus(AccountStore.RECORD_RETENTION).toEpochMilli(), syncTo.toEpochMilli(),
+                        System.currentTimeMillis(), MAX_ARCHIVE_LOOKUPS));
+        if (archived.isEmpty() && metricIds.isEmpty()) return CompletableFuture.completedFuture(DailyMetricRefreshResult.empty());
+        int metricCount = Math.min(metricIds.size(), POST_DETAIL_BATCH_SIZE - archived.size());
+        List<String> ids = new ArrayList<>(metricIds.subList(0, metricCount));
+        ids.addAll(archived.keySet());
+        var base = existing != null && existing.profile() != null ? existing
+                : AccountStore.merge(null, profile, syncTo, List.of(), List.of(), List.of(), List.of(), null);
+        return fetchTweetBatchChunksAsync(baseUrl, base, ids, archived, apiKey, pacer, deadline, degraded);
     }
 
     private CompletableFuture<DailyMetricRefreshResult> fetchTweetBatchChunksAsync(
             String baseUrl,
             AccountStore.StoredAccount existing,
             List<String> ids,
+            Map<String, Long> archived,
             String apiKey,
             KeyPacer pacer,
             Instant deadline,
@@ -1946,13 +1995,16 @@ public class TwitterApiIoProvider {
                     presentIds.add(nodeId);
                     JsonNode authorNode = node.path("author");
                     XUserSummary author = authorNode.isObject() ? parseUserNode(authorNode, "") : null;
-                    if (!matchesTweetAuthor(author, existing.profile())) {
+                    Long archiveTime = archived.get(nodeId);
+                    if (!matchesTweetAuthor(author, existing.profile())
+                            || (archiveTime != null && (author == null || !existing.profile().id().equals(author.id())))) {
                         degraded.set(true);
                         chunkRejectedAny = true;
                         continue;
                     }
                     RawTweet parsed = parseMetricTweet(node, selfUsername, existing, includesFreeData(refreshed));
-                    if (parsed == null || parsed.createdAt() == null) {
+                    if (parsed == null || parsed.createdAt() == null
+                            || (archiveTime != null && parsed.createdAt().getEpochSecond() != archiveTime)) {
                         degraded.set(true);
                         chunkRejectedAny = true;
                         continue;
@@ -1969,7 +2021,7 @@ public class TwitterApiIoProvider {
                     if (!presentIds.contains(reqId)
                             && (!includesFreeData(refreshed) || paidConfirmedMissing.contains(reqId))) {
                         confirmedDeletedIds.add(reqId);
-                        deletedInChunk++;
+                        if (!archived.containsKey(reqId)) deletedInChunk++;
                     }
                 }
                 if (validCount > 0 || deletedInChunk > 0) {
@@ -1978,6 +2030,20 @@ public class TwitterApiIoProvider {
                 if (chunkRejectedAny && validCount == 0 && deletedInChunk == 0) {
                     anyBatchFailed = true;
                 }
+            }
+            if (!archived.isEmpty()) {
+                Set<String> unavailable = new HashSet<>(attemptedIds);
+                unavailable.retainAll(archived.keySet());
+                unavailable.removeAll(observedAtById.keySet());
+                if (!unavailable.isEmpty()) {
+                    ownerStore.tx(tx -> {
+                        tx.deferReportPosts(existing.profile().id(), unavailable, confirmedDeletedIds, System.currentTimeMillis());
+                        return null;
+                    });
+                }
+                log.info("report_archive_lookup candidates={} verified={} unavailable={}", archived.size(),
+                        archived.keySet().stream().filter(observedAtById::containsKey).count(), unavailable.size());
+                confirmedDeletedIds.removeAll(archived.keySet());
             }
             return new DailyMetricRefreshResult(
                     attemptedIds, refreshedTweets, observedAtById, confirmedDeletedIds,
@@ -2102,6 +2168,7 @@ public class TwitterApiIoProvider {
     }
 
     private record StreamFill(List<Object> items, List<long[]> coverage, int pages, Map<String, Long> metricsObservedAt) {
+        static StreamFill empty() { return new StreamFill(List.of(), List.of(), 0, Map.of()); }
     }
 
     private record StreamContext(

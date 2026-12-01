@@ -27,6 +27,90 @@ import static org.mockito.Mockito.*;
 class SourceCollectorBoundaryTest {
     @TempDir Path tempDir;
 
+    @Test void silentReportInboundResumesWhenFreeSearchRecoversAfterRetryExhaustion() throws java.io.IOException {
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        var props = new com.xops.hub.config.XOpsProperties();
+        props.setDiskCacheDir(tempDir.toString());
+        props.setTwitterapiIoKey("fixture");
+        var provider = mock(TwitterApiIoProvider.class);
+        var gate = mock(com.xops.hub.provider.PaidCapabilityGate.class);
+        var hub = new CommunityHubService(props, new com.xops.hub.provider.DemoXDataProvider(), provider, null, mapper);
+        hub.setPaidCapabilityGate(gate);
+        var owner = new XUserSummary(com.xops.hub.model.AuthorIdentity.ARCHIVE_ACCOUNT_ID, "elidlicom", "Owner",
+                "", "", false, 0, 0, 0, "");
+        var stale = com.xops.hub.store.AccountStore.merge(null, owner, Instant.now().minusSeconds(7200),
+                List.of(), List.of(), List.of(), List.of(), null);
+        com.xops.hub.store.AccountStore.write(tempDir.resolve("users/by-id").resolve(owner.id()).resolve("store_v1.json.gz"), stale, mapper);
+        when(gate.isExhausted("silent-history:elidlicom:inbound")).thenReturn(true);
+        when(provider.isFreeInboundConfigured()).thenReturn(true);
+        when(provider.isFreeSearchCircuitOpen()).thenReturn(true, false);
+        var result = new TwitterApiIoProvider.SyncOutcome(stale, false, false, true, 0);
+        when(provider.syncStoreSilentHistoryStep(eq("elidlicom"), any(), eq(3), eq(owner.id()), eq(true), eq(true))).thenReturn(result);
+        when(provider.syncStoreSilentHistoryStep(eq("elidlicom"), any(), eq(3), eq(owner.id()), eq(true))).thenReturn(result);
+        hub.runOneSilentTop10HistoryStepNow();
+        hub.runOneSilentTop10HistoryStepNow();
+        verify(provider).syncStoreSilentHistoryStep(eq("elidlicom"), any(), eq(3), eq(owner.id()), eq(true));
+        verify(gate).markSucceeded("silent-history:elidlicom:inbound");
+
+        clearInvocations(gate, provider);
+        when(gate.isExhausted("silent-history:elidlicom")).thenReturn(true);
+        when(provider.canReadInboundForFree("")).thenReturn(true);
+        when(provider.syncFreeInboundHistoryStep(eq("elidlicom"), any(), eq(3), eq(owner.id()))).thenReturn(result);
+        hub.runOneSilentTop10HistoryStepNow();
+        verify(provider).syncFreeInboundHistoryStep(eq("elidlicom"), any(), eq(3), eq(owner.id()));
+        verify(gate).markSucceeded("silent-history:elidlicom:inbound");
+        verify(gate, never()).markSucceeded("silent-history:elidlicom");
+    }
+
+    @Test void exhaustedFreeInboundResumesTheSavedCursorAfterCooldownIncludingLegacyState() {
+        var mapper = new ObjectMapper();
+        var store = new AssistantStore(tempDir, mapper);
+        var provider = mock(TwitterApiIoProvider.class);
+        var hub = mock(CommunityHubService.class);
+        var clock = mock(Clock.class);
+        var now = new java.util.concurrent.atomic.AtomicLong(Instant.parse("2026-12-01T12:00:00Z").toEpochMilli());
+        var legacy = mapper.createObjectNode().put("inboundRetryExhausted", true).put("lastAttemptAt", now.get())
+                .put("inboundError", "免费接口连续重试 3 次未成功，等待手动触发重试");
+        assertThat(SourceCollector.historyDimensionDue(legacy, "inbound", now.get(), true)).isTrue();
+        assertThat(SourceCollector.historyDimensionDue(legacy, "inbound", now.get(), false)).isFalse();
+        when(clock.millis()).thenAnswer(call -> now.get());
+        when(clock.instant()).thenAnswer(call -> Instant.ofEpochMilli(now.get()));
+        var owner = new XUserSummary(com.xops.hub.model.AuthorIdentity.ARCHIVE_ACCOUNT_ID, "elidlicom", "Owner", "", "", false, 0, 0, 0, "");
+        String cursor = "fx:saved";
+        store.tx(tx -> {
+            tx.put("meta", "owner", mapper.createObjectNode().put("accountId", owner.id()).put("username", owner.username()));
+            tx.put("history_source", owner.id(), mapper.createObjectNode().put("authorId", owner.id()).put("eligible", true)
+                    .put("inboundRetryCount", 4).put("inboundRetryExhausted", true).put("inboundCursor", cursor)
+                    .put("inboundScanStartedAt", now.get() - 86400000L).put("inboundLastAttemptAt", now.get())
+                    .put("inboundError", "免费接口连续重试 3 次未成功，等待手动触发重试"));
+            return null;
+        });
+        when(hub.isSilentHistoryEnabled()).thenReturn(true);
+        when(provider.isFreeInboundConfigured()).thenReturn(true);
+        when(provider.canReadInboundForFree(anyString())).thenReturn(true);
+        when(provider.fetchInboundTextPage(eq(owner.username()), eq(owner.id()), eq(cursor), eq(100), any(), eq(true)))
+                .thenThrow(new XDataProviderException(503, "免费搜索暂不可用"))
+                .thenReturn(new TwitterApiIoProvider.TextInteractionPage(owner, List.of(), "", true));
+        var collector = new SourceCollector(store, provider, hub, mapper, clock);
+        collector.setPaidCapabilityGate(new com.xops.hub.provider.PaidCapabilityGate(clock));
+        try {
+            collector.tick();
+            verify(provider, never()).fetchInboundTextPage(anyString(), anyString(), anyString(), anyInt(), any(), anyBoolean());
+            now.addAndGet(3_600_001L);
+            collector.tick();
+            collector.tick();
+            verify(provider, times(1)).fetchInboundTextPage(eq(owner.username()), eq(owner.id()), eq(cursor), eq(100), any(), eq(true));
+            assertThat(record(store, "history_source", owner.id()).path("inboundCursor").asText()).isEqualTo(cursor);
+            now.addAndGet(3_600_001L);
+            collector.tick();
+            var saved = record(store, "history_source", owner.id());
+            assertThat(saved.path("inboundRetryExhausted").asBoolean()).isFalse();
+            assertThat(saved.path("inboundRetryCount").asInt()).isZero();
+            assertThat(saved.path("inboundBackfillComplete").asBoolean()).isTrue();
+            verify(provider, never()).fetchInboundTextPage(anyString(), anyString(), anyString(), anyInt(), any());
+        } finally { collector.stop(); }
+    }
+
     @Test void sparseInboundPageKeepsRestoredBodyAndHistoryUsesOnlyVerifiedOwnerCounts() {
         var mapper = new ObjectMapper();
         var store = new AssistantStore(tempDir, mapper);

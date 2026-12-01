@@ -65,6 +65,8 @@ public class SourceCollector {
     static final long SCAN_OVERLAP_MS = 30 * 60 * 1000L;
     private static final long HISTORY_INCREMENTAL_INTERVAL_MS = 5 * 60 * 1000L;
     static final long HISTORY_FAILURE_BACKOFF_MS = com.xops.hub.provider.PaidCapabilityGate.RETRY_INTERVAL_MS;
+    private static final long INBOUND_PROBE_INTERVAL_MS = java.time.Duration.ofHours(1).toMillis();
+    private static final String MANUAL_HISTORY_RETRY = "免费接口连续重试 3 次未成功，等待手动触发重试";
     static final long BUDGET_BACKOFF_MS = 10 * 60 * 1000L;
 
     private final AssistantStore store;
@@ -1251,6 +1253,7 @@ public class SourceCollector {
     }
 
     private boolean historyDimensionEligibleForTick(ObjectNode source, String prefix, long now, boolean freeAvailable) {
+        if (source.path(prefix + "RetryExhausted").asBoolean()) return historyDimensionDue(source, prefix, now, freeAvailable);
         if (paidCapabilityGate != null && source.path(prefix + "RetryCount").asInt(0) > 0) {
             String key = source.path(prefix + "RetryKey").asText("history-source:" + source.path("id").asText()
                     + ":" + prefix + ":" + source.path(prefix + "Cursor").asText(""));
@@ -1269,6 +1272,11 @@ public class SourceCollector {
                 || source.path(prefix + "RetryExhausted").asBoolean(false)) {
             return;
         }
+        if (!timeline && provider.isFreeInboundConfigured()) {
+            long delay = provider.freeSearchCircuitRemainingMs();
+            if (delay > 0 && paidCapabilityGate.deferRunningRetry(source.path("inboundRetryKey").asText(),
+                    clock.millis() + delay)) return;
+        }
         String ownerId = store.boundOwnerId();
         PaidCapabilityGate.runWithCaller(PaidCapabilityGate.PRIVILEGED_USERNAME, ownerId, sourceId.equals(ownerId),
                 () -> executeHistoryDimension(source, timeline, clock.millis(), true));
@@ -1276,7 +1284,7 @@ public class SourceCollector {
 
     private void executeHistoryDimension(ObjectNode due, boolean timeline, long now, boolean fromScheduledRetry) {
         boolean freeMode = provider.isFreeInboundConfigured();
-        if (fromScheduledRetry && freeMode) {
+        if (fromScheduledRetry && freeMode && timeline) {
             provider.resetFreeCircuitForActiveSync();
         }
         String id = due.path("id").asText();
@@ -1321,7 +1329,7 @@ public class SourceCollector {
             String retryCursor = failedScan == null ? "" : failedScan.cursor();
             String retryKey = "history-source:" + id + ":" + dimension + ":" + retryCursor;
             PaidCapabilityGate.RetrySnapshot snap = null;
-            if (paidCapabilityGate != null && backgroundCollectionEnabled) {
+            if (paidCapabilityGate != null && backgroundCollectionEnabled && !due.path(dimension + "RetryExhausted").asBoolean()) {
                 String capability = freeMode ? "fxtwitter_free_source" : "twitterapi_io_read";
                 String ownerId = store.boundOwnerId();
                 snap = paidCapabilityGate.scheduleIdempotentRetry(
@@ -1345,12 +1353,16 @@ public class SourceCollector {
                                     || (fromScheduledRetry && finalSnap.retryCount() >= PaidCapabilityGate.MAX_IDEMPOTENT_RETRIES)))
                                 || failCount > PaidCapabilityGate.MAX_IDEMPOTENT_RETRIES)
                             : failCount > PaidCapabilityGate.MAX_IDEMPOTENT_RETRIES;
+                    boolean probeInbound = exhausted && !timeline && transientFreeFailure;
                     ObjectNode next = source.deepCopy()
+                            .put(dimension + "LastAttemptAt", attemptAt)
                             .put(dimension + "RetryKey", retryKey)
                             .put(dimension + "RetryCount", failCount)
                             .put(dimension + "RetryExhausted", exhausted)
-                            .put(dimension + "Error", exhausted ? "免费接口连续重试 3 次未成功，等待手动触发重试" : safeError(ex))
+                            .put(dimension + "Error", !exhausted ? safeError(ex) : probeInbound
+                                    ? "免费入站搜索暂不可用，一小时后自动重试" : MANUAL_HISTORY_RETRY)
                             .put("nextDimension", timeline ? "INBOUND" : "TIMELINE");
+                    if (!timeline) next.put("inboundAutoProbe", probeInbound);
                     if (!exhausted && !transientFreeFailure
                             && failedScan != null && !failedScan.cursor().isBlank() && !UpstreamBudgetGuard.isBudgetReached(ex)) {
                         int failures = next.path(dimension + "CursorFailures").asInt(0) + 1;
@@ -1385,7 +1397,11 @@ public class SourceCollector {
 
     static boolean historyDimensionDue(ObjectNode source, String prefix, long now, boolean freeAvailable) {
         if (source.path(prefix + "RetryExhausted").asBoolean(false)) {
-            return false;
+            // Older records only persisted the generic exhausted message. Probe those through the free route.
+            boolean legacy = MANUAL_HISTORY_RETRY.equals(source.path("inboundError").asText());
+            long lastAttempt = source.path("inboundLastAttemptAt").asLong();
+            return "inbound".equals(prefix) && freeAvailable && source.path("inboundAutoProbe").asBoolean(legacy)
+                    && now - lastAttempt >= INBOUND_PROBE_INTERVAL_MS;
         }
         String dimError = source.path(prefix + "Error").asText("");
         if (!dimError.isBlank()) {
@@ -1511,7 +1527,7 @@ public class SourceCollector {
             if (current != null) {
                 ObjectNode next = current.deepCopy().put("lastSuccessAt", completedAt).put("inboundError", "")
                         .put("inboundRetryKey", "").put("inboundRetryCount", 0)
-                        .put("inboundRetryExhausted", false)
+                        .put("inboundRetryExhausted", false).put("inboundAutoProbe", false)
                         .put("inboundCursor", scanComplete ? "" : page.nextCursor())
                         .put("inboundCursorProvider", TIMELINE_PROVIDER)
                         .put("inboundCursorEndpoint", INBOUND_ENDPOINT)

@@ -123,8 +123,11 @@ function response(username = 'alice', id = '1001') {
 
     const daily = context();
     daily.state.dailyCacheStatus = {snapshotAt: '2026-11-14T18:53:05Z',
-        latestMetricFetchedAt: '2026-11-14T19:03:05Z', recentPosts: 1, recentInbound: 0, pendingMetricPosts: 0};
+        latestMetricFetchedAt: '2026-11-14T19:03:05Z', timelineCovered: true, inboundCovered: false,
+        recentPosts: 1, recentInbound: 0, pendingMetricPosts: 0};
     daily.renderDailyCacheStatus({});
+    assert.match(daily.$('dailyCacheStatusHint').textContent, /近24h推文时段已扫描，已收录 1 条/);
+    assert.match(daily.$('dailyCacheStatusHint').textContent, /收到的互动待补齐，已收录 0 条/);
     assert.match(daily.$('dailyCacheStatusHint').textContent, /指标最近采集.*近24h.*分批读数/);
     assert.match(daily.$('dailyCacheStatusHint').textContent, /03:03:05/);
     delete daily.state.dailyCacheStatus.latestMetricFetchedAt;

@@ -602,8 +602,8 @@ async function main() {
             function $(id) { return document.getElementById(id); }
             const toastShown = !$("copyToast").hidden;
             const coverage = $("dailyCacheStatusHint");
-            const syncedStatusShown = !coverage.hidden && coverage.textContent.includes("近24h推文已覆盖")
-                && coverage.textContent.includes("收到的互动已覆盖");
+            const syncedStatusShown = !coverage.hidden && coverage.textContent.includes("近24h推文时段已扫描")
+                && coverage.textContent.includes("收到的互动时段已扫描");
             // Click locked 7d button
             const btn7d = document.querySelector('.seg-btn[data-period="WEEK"]');
             btn7d.click();

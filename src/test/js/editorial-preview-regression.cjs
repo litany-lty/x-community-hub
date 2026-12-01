@@ -230,6 +230,7 @@ test("timeline repaint keeps the strict same-author cooldown for patrol releases
         resolveDualCdView: () => ({authorActive: true}), isDirectPassRepostCategory: category => category === "MODEL_RELEASE",
         REPOST_SAME_AUTHOR_COOLDOWN_MS: 16 * 3600000});
     vm.runInContext(functionsBetween("function quoteDeliveryStatus(", "function preservePublishedQuote(")
+        + functionsBetween("function isUnlimitedAutoRepostSource(", "function repostCategoryLabel(")
         + functionsBetween("function recomputeTimeline16hWindow(", "function renderRepostPreviewHeader("), ui);
     ui.recomputeTimeline16hWindow();
     assert.equal(decision.wouldAutoRepost, false);

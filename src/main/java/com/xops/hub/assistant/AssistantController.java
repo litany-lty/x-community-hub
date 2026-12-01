@@ -81,6 +81,16 @@ public final class AssistantController {
         if (deletedTasks != null) deletedTasks.forEach(worker::interrupt);
     }
 
+    private Boolean resolvePrecheckedChatGptReady(ObjectNode piAuthStatus) {
+        if (environment != null && "true".equalsIgnoreCase(environment.getProperty("xops.test-disable-chatgpt-oauth", "false"))) {
+            return false;
+        }
+        if (piAuthStatus != null) {
+            return piAuthStatus.path("ready").asBoolean(false);
+        }
+        return AssistantConnection.isProviderConfigured(environment, (AssistantStore) null, "chatgpt");
+    }
+
     @GetMapping("/dashboard")
     public ObjectNode dashboard(@RequestParam(defaultValue="100") int limit,@RequestParam(defaultValue="0") int offset,
                                 @RequestParam(required=false) Integer topicOffset, @RequestParam(defaultValue="") String q,
@@ -91,6 +101,8 @@ public final class AssistantController {
         if (autoRepostService != null) autoRepostService.reconcileAcceptedReceipts();
         purgeExpired();
         publishing.reconcile(owner.id());
+        ObjectNode piAuthStatus = piJudge != null ? piJudge.checkAuth(false) : null;
+        Boolean chatGptReady = resolvePrecheckedChatGptReady(piAuthStatus);
         int size=limit(limit), start=Math.max(0,offset);
         int topicStart=topicOffset==null?start:Math.max(0,topicOffset);
         var out=store.tx(tx->{
@@ -111,12 +123,12 @@ public final class AssistantController {
                     .put("postPolishPrompt", AssistantWorkflow.resolvePostPolishPrompt(config));
             if (environment != null) {
                 config.put("provider", provider)
-                        .put("credentialConfigured", AssistantConnection.isProviderConfigured(environment, tx, provider));
+                        .put("credentialConfigured", AssistantConnection.isProviderConfigured(environment, tx, provider, chatGptReady));
             }
             d.set("settings", config);
             d.set("capabilities", capabilities(tx, config));
             var configuredProviders = object()
-                    .put("chatgpt", AssistantConnection.isProviderConfigured(environment, tx, "chatgpt"))
+                    .put("chatgpt", AssistantConnection.isProviderConfigured(environment, tx, "chatgpt", chatGptReady))
                     .put("openai", AssistantConnection.isProviderConfigured(environment, tx, "openai"))
                     .put("google", AssistantConnection.isProviderConfigured(environment, tx, "google"))
                     .put("deepseek", AssistantConnection.isProviderConfigured(environment, tx, "deepseek"))
@@ -238,7 +250,7 @@ public final class AssistantController {
         style.put("sampleCount",sampleCoverage.path("collected").asInt()).set("coverage",sampleCoverage);
         out.set("history",sources.history());
         out.set("storage",store.storage());
-        if (piJudge != null) out.set("piAgent", piJudge.checkAuth(false));
+        if (piAuthStatus != null) out.set("piAgent", piAuthStatus);
         if (budgetGuard != null) out.set("upstreamBudget", mapper.valueToTree(budgetGuard.snapshotMetrics()));
         return out;
     }
@@ -246,12 +258,15 @@ public final class AssistantController {
     @PostMapping("/settings")
     public ObjectNode updateSettings(@RequestBody ObjectNode body) {
         var interrupted = new LinkedHashMap<String,String>();
+        Boolean chatGptReady = (body.has("provider") || body.has("apiKeys"))
+                ? resolvePrecheckedChatGptReady(piJudge != null ? piJudge.checkAuth(false) : null)
+                : null;
         ObjectNode updated = store.tx(tx->{
             var config=settings(tx);
             var previous=config.deepCopy();
             if(body.has("version")) expect(config,body);
             if(body.has("provider")) {
-                AssistantConnection.switchProvider(tx,config,body.path("provider").asText(""),environment);
+                AssistantConnection.switchProvider(tx,config,body.path("provider").asText(""),environment,chatGptReady);
                 config.put("providerManuallySelected", true);
             }
             for(String key:List.of("enabled","collectionEnabled","modelEnabled","postPolishEnabled")) if(body.has(key)) {
@@ -306,7 +321,7 @@ public final class AssistantController {
                 }
                 if (secretChanged) {
                     tx.put("secret", "api_keys", existingSecrets);
-                    int nextConnVer = AssistantConnection.recordServerConnectionChange(tx, environment);
+                    int nextConnVer = AssistantConnection.recordServerConnectionChange(tx, environment, chatGptReady);
                     config.put("connectionVersion", nextConnVer);
                 }
             }

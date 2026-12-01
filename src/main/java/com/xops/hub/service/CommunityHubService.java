@@ -2776,6 +2776,7 @@ public class CommunityHubService {
         long oldestAttempt = Long.MAX_VALUE;
         final String ownerSilentTimelineKey = "silent-history:elidlicom";
         final String ownerSilentInboundKey = "silent-history:elidlicom:inbound";
+        boolean timelineRetryExhausted = paidCapabilityGate != null && paidCapabilityGate.isExhausted(ownerSilentTimelineKey);
         for (LongHistoryCandidate candidate : candidates) {
             XUserSummary u = candidate.user();
             if (u == null || u.id() == null || u.id().isBlank() || u.username() == null || u.username().isBlank()) {
@@ -2788,10 +2789,7 @@ public class CommunityHubService {
                 continue;
             }
             boolean isOwnerCand = candidate.owner() || isAuthorIdentity(handleKey, u.id());
-            boolean ownerTimelineExhausted = isOwnerCand && paidCapabilityGate != null
-                    && (paidCapabilityGate.isExhausted("silent-history:elidlicom")
-                        || paidCapabilityGate.isExhausted(ownerSilentTimelineKey));
-            if (ownerTimelineExhausted) {
+            if (isOwnerCand && timelineRetryExhausted && !twitterApiIoProvider.canReadInboundForFree("")) {
                 continue;
             }
             String ownerKey = accountOwnerKey(handleKey, u.id());
@@ -2834,13 +2832,16 @@ public class CommunityHubService {
         }
         silentHistoryLastAttemptMs.put(ownerKey, nowMs);
         boolean chosenOwner = chosen.owner() || isAuthorIdentity(handleKey, uid);
+        boolean inboundOnly = chosenOwner && timelineRetryExhausted;
         boolean bindSilentScope = chosenOwner || !twitterApiIoProvider.isUsingLoopbackBaseUrl() || paidCapabilityGate != null;
         boolean usePureFreeSilent = twitterApiIoProvider.isFreeInboundConfigured();
         boolean ownerInboundPaused = chosenOwner && usePureFreeSilent && paidCapabilityGate != null
                 && paidCapabilityGate.isExhausted(ownerSilentInboundKey);
         boolean freeSearchCircuitOpen = chosenOwner && usePureFreeSilent && twitterApiIoProvider.isFreeSearchCircuitOpen();
-        boolean skipInboundThisTick = ownerInboundPaused || freeSearchCircuitOpen;
+        // Exhaustion caps fast retries. The next normal tick may resume once the free search circuit has closed.
+        boolean skipInboundThisTick = freeSearchCircuitOpen;
         java.util.function.Supplier<TwitterApiIoProvider.SyncOutcome> silentCall = () -> {
+            if (inboundOnly) return twitterApiIoProvider.syncFreeInboundHistoryStep(handle, before, 3, uid);
             if (!usePureFreeSilent) {
                 return twitterApiIoProvider.syncStoreSilentHistoryStep(handle, before, 3, uid);
             }
@@ -2852,7 +2853,9 @@ public class CommunityHubService {
                 ? com.xops.hub.provider.PaidCapabilityGate.withCaller(handleKey, uid, chosenOwner, silentCall)
                 : silentCall.get();
         // If free inbound search circuit is open and not yet exhausted, register inbound idempotent retry separately without blocking timeline!
-        if (chosenOwner && usePureFreeSilent && !ownerInboundPaused && freeSearchCircuitOpen && paidCapabilityGate != null) {
+        boolean inboundUnavailable = freeSearchCircuitOpen
+                || (chosenOwner && usePureFreeSilent && twitterApiIoProvider.isFreeSearchCircuitOpen());
+        if (chosenOwner && usePureFreeSilent && !ownerInboundPaused && inboundUnavailable && paidCapabilityGate != null) {
             paidCapabilityGate.scheduleIdempotentRetry(
                     ownerSilentInboundKey,
                     "fxtwitter_free_read",
@@ -2860,17 +2863,19 @@ public class CommunityHubService {
                     uid,
                     "免费入站搜索暂不可用",
                     () -> {
-                        twitterApiIoProvider.resetFreeCircuitForActiveSync();
+                        long delay = twitterApiIoProvider.freeSearchCircuitRemainingMs();
+                        if (delay > 0 && paidCapabilityGate.deferRunningRetry(ownerSilentInboundKey,
+                                System.currentTimeMillis() + delay)) return;
                         runOneSilentTop10HistoryStepNow();
                     }
             );
-        } else if (chosenOwner && !skipInboundThisTick && !outcome.degraded() && paidCapabilityGate != null) {
+        } else if (chosenOwner && !inboundUnavailable && !outcome.degraded() && paidCapabilityGate != null) {
             paidCapabilityGate.markSucceeded(ownerSilentInboundKey);
         }
         if (outcome.degraded() && !outcome.progressed()) {
             long cooldownUntil = System.currentTimeMillis() + com.xops.hub.provider.PaidCapabilityGate.RETRY_INTERVAL_MS;
             silentHistoryDegradedCooldownUntilMs.put(ownerKey, cooldownUntil);
-            if (chosenOwner && paidCapabilityGate != null) {
+            if (chosenOwner && !inboundOnly && paidCapabilityGate != null) {
                 paidCapabilityGate.scheduleIdempotentRetry(
                         ownerSilentTimelineKey,
                         usePureFreeSilent ? "fxtwitter_free_read" : "twitterapi_io_read",
@@ -2889,9 +2894,8 @@ public class CommunityHubService {
             }
         } else {
             silentHistoryDegradedCooldownUntilMs.remove(ownerKey);
-            if (chosenOwner && paidCapabilityGate != null) {
+            if (chosenOwner && !inboundOnly && paidCapabilityGate != null) {
                 paidCapabilityGate.markSucceeded(ownerSilentTimelineKey);
-                paidCapabilityGate.markSucceeded("silent-history:elidlicom");
             }
         }
         if (outcome.store() == null || outcome.store().profile() == null || (!outcome.progressed() && before != null)) {

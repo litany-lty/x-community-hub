@@ -2321,8 +2321,8 @@
             status.latestMetricFetchedAt ? `指标最近采集 ${fmtTime(status.latestMetricFetchedAt)}（近24h，分批读数）`
                 : "指标最近采集时间未确认（近24h）",
             ...reportSyncTimes(status),
-            `近24h推文${status.timelineCovered ? "已覆盖" : "待补齐"} ${status.recentPosts} 条`,
-            `收到的互动${status.inboundCovered ? "已覆盖" : "待补齐"} ${status.recentInbound} 条`,
+            `近24h推文${status.timelineCovered ? "时段已扫描" : "待补齐"}，已收录 ${status.recentPosts} 条`,
+            `收到的互动${status.inboundCovered ? "时段已扫描" : "待补齐"}，已收录 ${status.recentInbound} 条`,
             status.unattemptedMetricPosts === undefined ? `待补指标 ${status.pendingMetricPosts} 帖`
                 : `可补指标 ${status.unattemptedMetricPosts} 帖 · 本轮暂不可得 ${Math.max(0, status.pendingMetricPosts - status.unattemptedMetricPosts)} 帖`
         ] : [report.fetchedAt ? `原报表终点 ${fmtTime(report.fetchedAt)}` : ""];

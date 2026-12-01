@@ -18,6 +18,9 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -541,15 +544,25 @@ public class PiAgentViralJudge {
     }
 
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(PiAgentViralJudge.class);
+    private static final ExecutorService CLI_IO_EXECUTOR = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "xops-cli-io");
+        t.setDaemon(true);
+        return t;
+    });
+    private record CachedAuthEntry(ObjectNode status, long checkedAtMs, boolean refreshed) { }
+
+    private static final int MAX_SHARED_AUTH_SCOPES = 256;
+    private static final ConcurrentHashMap<String, Object> SHARED_AUTH_LOCKS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, CachedAuthEntry> SHARED_AUTH_CACHE = new ConcurrentHashMap<>();
     private final ObjectMapper mapper;
     private final Environment environment;
     private final CliRunner runner;
     private final boolean customRunner;
+    private final Object instanceAuthLock = new Object();
     @Autowired(required = false)
     private AssistantStore assistantStore;
     private volatile CommandCodeTextModelClient.Transport httpTransport;
-    private volatile ObjectNode cachedAuthStatus;
-    private volatile long cachedAuthAtMs;
+    private volatile CachedAuthEntry cachedAuth;
 
     @Autowired
     public PiAgentViralJudge(ObjectMapper mapper, @Autowired(required = false) Environment environment) {
@@ -624,90 +637,107 @@ public class PiAgentViralJudge {
     }
 
     public ObjectNode checkAuth(boolean allowRefresh) {
-        long now = System.currentTimeMillis();
-        if (!allowRefresh && cachedAuthStatus != null && now - cachedAuthAtMs < AUTH_CACHE_TTL_MS) {
-            return cachedAuthStatus.deepCopy();
-        }
         String preferred = preferredBackend();
         String piBin = resolvePiBinary();
         String codexBin = resolveCodexBinary();
-
-        boolean piReady = false;
-        String piDetail = "";
-        if (!piBin.isBlank() && !"codex".equals(preferred)) {
-            List<String> cmd = new ArrayList<>(List.of(piBin, "auth", "check", "--provider", DEFAULT_PI_PROVIDER, "--json"));
-            if (!allowRefresh) cmd.add("--no-refresh");
-            try {
-                CliResult res = runner.run(cmd, "", Duration.ofSeconds(allowRefresh ? 12 : 5));
-                JsonNode parsed = parseFirstJsonObject(res.stdout());
-                piReady = parsed != null && "ready".equalsIgnoreCase(parsed.path("status").asText(""));
-                piDetail = parsed == null ? "" : parsed.path("reason").asText("");
-            } catch (Exception ex) {
-                piDetail = safeMessage(ex);
+        String scopeKey = customRunner ? null : authScopeKey(preferred, piBin, codexBin);
+        long enterMs = System.currentTimeMillis();
+        if (!allowRefresh) {
+            CachedAuthEntry fast = readAuthCache(scopeKey);
+            if (fast != null && enterMs - fast.checkedAtMs() < AUTH_CACHE_TTL_MS) {
+                return fast.status().deepCopy();
             }
         }
-
-        boolean codexOAuthReady = false;
-        boolean codexApiKeyOnly = false;
-        String codexDetail = "";
-        if (!codexBin.isBlank() && !"pi".equals(preferred)) {
-            try {
-                CliResult res = runner.run(List.of(codexBin, "login", "status"), "", Duration.ofSeconds(5));
-                String combined = (res.stdout() + "\n" + res.stderr()).strip();
-                String lower = combined.toLowerCase(Locale.ROOT);
-                codexOAuthReady = res.exitCode() == 0 && lower.contains("logged in using chatgpt");
-                codexApiKeyOnly = res.exitCode() == 0 && lower.contains("api key") && !codexOAuthReady;
-                codexDetail = truncate(combined, 120);
-            } catch (Exception ex) {
-                codexDetail = safeMessage(ex);
+        Object lock = authLockFor(scopeKey);
+        synchronized (lock) {
+            long now = System.currentTimeMillis();
+            CachedAuthEntry current = readAuthCache(scopeKey);
+            if (!allowRefresh && current != null && now - current.checkedAtMs() < AUTH_CACHE_TTL_MS) {
+                return current.status().deepCopy();
             }
+            if (allowRefresh && current != null && current.refreshed()
+                    && current.checkedAtMs() >= enterMs
+                    && current.status().path("ready").asBoolean(false)) {
+                return current.status().deepCopy();
+            }
+
+            boolean piReady = false;
+            String piDetail = "";
+            if (!piBin.isBlank() && !"codex".equals(preferred)) {
+                List<String> cmd = new ArrayList<>(List.of(piBin, "auth", "check", "--provider", DEFAULT_PI_PROVIDER, "--json"));
+                if (!allowRefresh) cmd.add("--no-refresh");
+                try {
+                    CliResult res = runner.run(cmd, "", Duration.ofSeconds(allowRefresh ? 12 : 5));
+                    JsonNode parsed = parseFirstJsonObject(res.stdout());
+                    piReady = parsed != null && "ready".equalsIgnoreCase(parsed.path("status").asText(""));
+                    piDetail = parsed == null ? "" : parsed.path("reason").asText("");
+                } catch (Exception ex) {
+                    piDetail = safeMessage(ex);
+                }
+            }
+
+            boolean codexOAuthReady = false;
+            boolean codexApiKeyOnly = false;
+            String codexDetail = "";
+            if (!codexBin.isBlank() && !"pi".equals(preferred)) {
+                try {
+                    CliResult res = runner.run(List.of(codexBin, "login", "status"), "", Duration.ofSeconds(5));
+                    String combined = (res.stdout() + "\n" + res.stderr()).strip();
+                    String lower = combined.toLowerCase(Locale.ROOT);
+                    codexOAuthReady = res.exitCode() == 0 && lower.contains("logged in using chatgpt");
+                    codexApiKeyOnly = res.exitCode() == 0 && lower.contains("api key") && !codexOAuthReady;
+                    codexDetail = truncate(combined, 120);
+                } catch (Exception ex) {
+                    codexDetail = safeMessage(ex);
+                }
+            }
+
+            String activeBackend = "";
+            if ("pi".equals(preferred)) {
+                activeBackend = piReady ? "PI_AGENT_OAUTH" : "";
+            } else if ("codex".equals(preferred)) {
+                activeBackend = codexOAuthReady ? "CODEX_CLI_OAUTH" : "";
+            } else {
+                // Auto: prefer whichever ChatGPT OAuth login is ready right now (PI Agent first if ready, else official Codex CLI).
+                activeBackend = piReady ? "PI_AGENT_OAUTH" : (codexOAuthReady ? "CODEX_CLI_OAUTH" : "");
+            }
+
+            boolean installed = !piBin.isBlank() || !codexBin.isBlank();
+            boolean ready = !activeBackend.isBlank();
+            ObjectNode out = mapper.createObjectNode()
+                    .put("installed", installed)
+                    .put("ready", ready)
+                    .put("authMode", "CHATGPT_OAUTH_ONLY")
+                    .put("apiBillingDisabled", true)
+                    .put("activeBackend", activeBackend)
+                    .put("piInstalled", !piBin.isBlank())
+                    .put("piReady", piReady)
+                    .put("codexInstalled", !codexBin.isBlank())
+                    .put("codexReady", codexOAuthReady)
+                    .put("loginCommand", "codex login --device-auth  或  pi（输入 /login 选 ChatGPT）");
+            var skillsNode = out.putArray("activeSkills");
+            REQUIRED_QUOTE_SKILLS.forEach(skillsNode::add);
+
+            if (ready) {
+                String label = "PI_AGENT_OAUTH".equals(activeBackend)
+                        ? "PI Agent · ChatGPT OAuth 已登录（非 API 计费）"
+                        : "Codex CLI · ChatGPT OAuth 已登录（非 API 计费）";
+                out.put("status", "READY").put("message", label);
+            } else if (!installed) {
+                out.put("status", "NOT_INSTALLED")
+                        .put("message", "未检测到 codex 或 pi 命令");
+            } else if (codexApiKeyOnly) {
+                out.put("status", "OAUTH_REQUIRED")
+                        .put("message", "检测到 API Key 模式已拦截：请执行 codex login 切换为 ChatGPT 第三方登录（非 API 计费）");
+            } else {
+                out.put("status", "LOGIN_REQUIRED")
+                        .put("reason", !piDetail.isBlank() ? piDetail : codexDetail)
+                        .put("message", "尚未完成 ChatGPT OAuth 登录：请执行 codex login 或 pi（/login 选 ChatGPT）");
+            }
+
+            cacheAuth(scopeKey, out, System.currentTimeMillis(), allowRefresh);
+            return out.deepCopy();
         }
-
-        String activeBackend = "";
-        if ("pi".equals(preferred)) {
-            activeBackend = piReady ? "PI_AGENT_OAUTH" : "";
-        } else if ("codex".equals(preferred)) {
-            activeBackend = codexOAuthReady ? "CODEX_CLI_OAUTH" : "";
-        } else {
-            // Auto: prefer whichever ChatGPT OAuth login is ready right now (PI Agent first if ready, else official Codex CLI).
-            activeBackend = piReady ? "PI_AGENT_OAUTH" : (codexOAuthReady ? "CODEX_CLI_OAUTH" : "");
-        }
-
-        boolean installed = !piBin.isBlank() || !codexBin.isBlank();
-        boolean ready = !activeBackend.isBlank();
-        ObjectNode out = mapper.createObjectNode()
-                .put("installed", installed)
-                .put("ready", ready)
-                .put("authMode", "CHATGPT_OAUTH_ONLY")
-                .put("apiBillingDisabled", true)
-                .put("activeBackend", activeBackend)
-                .put("piInstalled", !piBin.isBlank())
-                .put("piReady", piReady)
-                .put("codexInstalled", !codexBin.isBlank())
-                .put("codexReady", codexOAuthReady)
-                .put("loginCommand", "codex login --device-auth  或  pi（输入 /login 选 ChatGPT）");
-        var skillsNode = out.putArray("activeSkills");
-        REQUIRED_QUOTE_SKILLS.forEach(skillsNode::add);
-
-        if (ready) {
-            String label = "PI_AGENT_OAUTH".equals(activeBackend)
-                    ? "PI Agent · ChatGPT OAuth 已登录（非 API 计费）"
-                    : "Codex CLI · ChatGPT OAuth 已登录（非 API 计费）";
-            out.put("status", "READY").put("message", label);
-        } else if (!installed) {
-            out.put("status", "NOT_INSTALLED")
-                    .put("message", "未检测到 codex 或 pi 命令");
-        } else if (codexApiKeyOnly) {
-            out.put("status", "OAUTH_REQUIRED")
-                    .put("message", "检测到 API Key 模式已拦截：请执行 codex login 切换为 ChatGPT 第三方登录（非 API 计费）");
-        } else {
-            out.put("status", "LOGIN_REQUIRED")
-                    .put("reason", !piDetail.isBlank() ? piDetail : codexDetail)
-                    .put("message", "尚未完成 ChatGPT OAuth 登录：请执行 codex login 或 pi（/login 选 ChatGPT）");
-        }
-
-        cacheAuth(out, now);
-        return out.deepCopy();
     }
 
     void setHttpTransportForTest(CommandCodeTextModelClient.Transport transport, AssistantStore store) {
@@ -880,7 +910,7 @@ public class PiAgentViralJudge {
 
     static final int PI_MAX_INLINE_ARG_BYTES = 32_768;
 
-    private static void addPiPromptFlag(
+    static void addPiPromptFlag(
             List<String> cmd,
             String flag,
             String content,
@@ -905,7 +935,7 @@ public class PiAgentViralJudge {
         cmd.add(file.toString());
     }
 
-    private static void cleanupTempDirs(List<Path> tempDirs) {
+    static void cleanupTempDirs(List<Path> tempDirs) {
         if (tempDirs == null) return;
         for (Path dir : tempDirs) {
             deleteQuietly(dir);
@@ -1148,6 +1178,7 @@ public class PiAgentViralJudge {
                 String sys = QUOTE_WRITER_SYSTEM_PROMPT + (skillGuidance.isBlank() ? "" : "\n\n" + skillGuidance);
                 rawQuote = runApiQuoteCall(quoteTarget.provider(), quoteTarget.model(), sys, buildPureQuoteWriterPrompt(resolvedInput));
             } else {
+                activeBackend = ensureChatGptWriterBackend(needChatGptAuth, activeBackend);
                 rawQuote = "PI_AGENT_OAUTH".equals(activeBackend)
                         ? runPiQuoteWriter(resolvedInput)
                         : runCodexQuoteWriter(resolvedInput);
@@ -1533,6 +1564,7 @@ public class PiAgentViralJudge {
                 String sys = QUOTE_WRITER_SYSTEM_PROMPT + (skillGuidance.isBlank() ? "" : "\n\n" + skillGuidance);
                 rawQuote = runApiQuoteCall(quoteTarget.provider(), quoteTarget.model(), sys, buildPureQuoteWriterPrompt(writerInput));
             } else {
+                activeBackend = ensureChatGptWriterBackend(needChatGptAuth, activeBackend);
                 rawQuote = "PI_AGENT_OAUTH".equals(activeBackend)
                         ? runPiQuoteWriter(writerInput)
                         : runCodexQuoteWriter(writerInput);
@@ -2213,9 +2245,49 @@ public class PiAgentViralJudge {
         };
     }
 
-    private void cacheAuth(ObjectNode node, long now) {
-        this.cachedAuthStatus = node;
-        this.cachedAuthAtMs = now;
+    private String ensureChatGptWriterBackend(boolean alreadyChecked, String activeBackend) {
+        if (alreadyChecked && activeBackend != null && !activeBackend.isBlank()) {
+            return activeBackend;
+        }
+        ObjectNode writerAuth = checkAuth(true);
+        if (!writerAuth.path("ready").asBoolean(false)) {
+            throw new IllegalStateException(writerAuth.path("message").asText("尚未完成 ChatGPT OAuth 第三方登录"));
+        }
+        String resolved = writerAuth.path("activeBackend").asText("");
+        if (resolved.isBlank()) {
+            throw new IllegalStateException(writerAuth.path("message").asText("尚未检测到可用的 ChatGPT OAuth 后端"));
+        }
+        return resolved;
+    }
+
+    private String authScopeKey(String preferred, String piBin, String codexBin) {
+        return preferred + "|" + piBin + "|" + codexBin
+                + "|" + resolveCodexHome(environment) + "|" + resolvePiAgentDir(environment);
+    }
+
+    private Object authLockFor(String scopeKey) {
+        if (scopeKey == null) return instanceAuthLock;
+        if (SHARED_AUTH_LOCKS.size() >= MAX_SHARED_AUTH_SCOPES && !SHARED_AUTH_LOCKS.containsKey(scopeKey)) {
+            SHARED_AUTH_LOCKS.clear();
+            SHARED_AUTH_CACHE.clear();
+        }
+        return SHARED_AUTH_LOCKS.computeIfAbsent(scopeKey, k -> new Object());
+    }
+
+    private CachedAuthEntry readAuthCache(String scopeKey) {
+        if (scopeKey == null) return cachedAuth;
+        return SHARED_AUTH_CACHE.get(scopeKey);
+    }
+
+    private void cacheAuth(String scopeKey, ObjectNode node, long now, boolean refreshed) {
+        CachedAuthEntry entry = new CachedAuthEntry(node.deepCopy(), now, refreshed);
+        this.cachedAuth = entry;
+        if (scopeKey != null) {
+            if (SHARED_AUTH_CACHE.size() >= MAX_SHARED_AUTH_SCOPES && !SHARED_AUTH_CACHE.containsKey(scopeKey)) {
+                SHARED_AUTH_CACHE.clear();
+            }
+            SHARED_AUTH_CACHE.put(scopeKey, entry);
+        }
     }
 
     JsonNode parseFirstJsonObject(String raw) {
@@ -2305,13 +2377,19 @@ public class PiAgentViralJudge {
         }
 
         Process proc = pb.start();
-        var stdoutFuture = CompletableFuture.supplyAsync(() -> readBounded(proc.getInputStream()));
-        var stderrFuture = CompletableFuture.supplyAsync(() -> readBounded(proc.getErrorStream()));
-        try (var out = proc.getOutputStream()) {
-            if (stdin != null && !stdin.isEmpty()) {
-                out.write(stdin.getBytes(StandardCharsets.UTF_8));
+        var stdoutFuture = CompletableFuture.supplyAsync(() -> readBounded(proc.getInputStream()), CLI_IO_EXECUTOR);
+        var stderrFuture = CompletableFuture.supplyAsync(() -> readBounded(proc.getErrorStream()), CLI_IO_EXECUTOR);
+        var stdinFuture = CompletableFuture.supplyAsync(() -> {
+            try (var out = proc.getOutputStream()) {
+                if (stdin != null && !stdin.isEmpty()) {
+                    out.write(stdin.getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                }
+                return (IOException) null;
+            } catch (IOException ex) {
+                return ex;
             }
-        }
+        }, CLI_IO_EXECUTOR);
         final boolean finished;
         try {
             finished = proc.waitFor(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
@@ -2319,6 +2397,9 @@ public class PiAgentViralJudge {
             killProcessTree(proc);
             Thread.currentThread().interrupt();
             throw ie;
+        } catch (Throwable t) {
+            killProcessTree(proc);
+            throw t;
         }
         if (!finished) {
             killProcessTree(proc);
@@ -2334,6 +2415,11 @@ public class PiAgentViralJudge {
             }
             throw new IOException(timeoutLabel + "超时（>" + timeout.toSeconds() + "s）");
         }
+        try {
+            stdinFuture.get(1, TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ignored) { }
         return new CliResult(proc.exitValue(), awaitStream(stdoutFuture), awaitStream(stderrFuture));
     }
 
@@ -2556,13 +2642,7 @@ public class PiAgentViralJudge {
         if (useApiWriter) {
             rawDraft = runApiQuoteCall(writerTarget.provider(), writerTarget.model(), REWRITE_WRITER_SYSTEM_PROMPT, writerPrompt);
         } else {
-            if (!needChatGptAuth) {
-                ObjectNode writerAuth = checkAuth(true);
-                if (!writerAuth.path("ready").asBoolean(false)) {
-                    throw new IllegalStateException(writerAuth.path("message").asText("尚未完成 ChatGPT OAuth 第三方登录"));
-                }
-                activeBackend = writerAuth.path("activeBackend").asText("");
-            }
+            activeBackend = ensureChatGptWriterBackend(needChatGptAuth, activeBackend);
             rawDraft = "PI_AGENT_OAUTH".equals(activeBackend)
                     ? runPiGenericWriter(REWRITE_WRITER_SYSTEM_PROMPT, writerPrompt, writerTarget.model(), resolveHumanizerSkillFiles())
                     : runCodexGenericWriter(REWRITE_WRITER_SYSTEM_PROMPT, writerPrompt, writerTarget.model());

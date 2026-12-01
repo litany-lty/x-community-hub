@@ -83,12 +83,12 @@ final class AssistantConnection {
                 targetProvider = defaultProvider;
             } else if (chatgptReady && "chatgpt".equals(defaultProvider) && !settings.path("providerManuallySelected").asBoolean(false)) {
                 targetProvider = "chatgpt";
-            } else if (isSupportedProvider(priorProvider) && isProviderConfigured(environment, tx, priorProvider)) {
+            } else if (isSupportedProvider(priorProvider) && isProviderConfigured(environment, tx, priorProvider, chatgptReady)) {
                 targetProvider = normalizeProvider(priorProvider);
             } else {
                 targetProvider = defaultProvider;
             }
-            switchProvider(tx, settings, targetProvider, environment);
+            switchProvider(tx, settings, targetProvider, environment, chatgptReady);
             settings.put("connectionVersion", next.path("version").asInt());
             tx.put("meta", "settings", settings);
             return null;
@@ -96,8 +96,12 @@ final class AssistantConnection {
     }
 
     static int recordServerConnectionChange(AssistantStore.Tx tx, Environment environment) {
+        return recordServerConnectionChange(tx, environment, null);
+    }
+
+    static int recordServerConnectionChange(AssistantStore.Tx tx, Environment environment, Boolean precheckedChatGptReady) {
         String explicit = environment == null ? "" : environment.getProperty(PROVIDER_ENV, "").strip().toLowerCase(Locale.ROOT);
-        boolean chatgptReady = isProviderConfigured(environment, tx, "chatgpt");
+        boolean chatgptReady = isProviderConfigured(environment, tx, "chatgpt", precheckedChatGptReady);
         var connection = object()
                 .put("chatgptOAuthReady", chatgptReady)
                 .put("openaiEndpoint", endpoint(environment, "openai"))
@@ -117,6 +121,11 @@ final class AssistantConnection {
     }
 
     static void switchProvider(AssistantStore.Tx tx, ObjectNode settings, String targetProvider, Environment environment) {
+        switchProvider(tx, settings, targetProvider, environment, null);
+    }
+
+    static void switchProvider(AssistantStore.Tx tx, ObjectNode settings, String targetProvider,
+                               Environment environment, Boolean precheckedChatGptReady) {
         String target = normalizeProvider(targetProvider);
         String priorProvider = settings.path("provider").asText("commandcode");
         if (!priorProvider.equals(target)) {
@@ -129,7 +138,7 @@ final class AssistantConnection {
         }
         settings.put("provider", target);
         if (environment != null) {
-            settings.put("credentialConfigured", isProviderConfigured(environment, tx, target));
+            settings.put("credentialConfigured", isProviderConfigured(environment, tx, target, precheckedChatGptReady));
         }
     }
 
@@ -309,11 +318,19 @@ final class AssistantConnection {
     }
 
     static boolean isProviderConfigured(Environment environment, AssistantStore.Tx tx, String provider) {
+        return isProviderConfigured(environment, tx, provider, null);
+    }
+
+    static boolean isProviderConfigured(Environment environment, AssistantStore.Tx tx, String provider,
+                                        Boolean precheckedChatGptReady) {
         if (!isSupportedProvider(provider)) return false;
         String normalized = normalizeProvider(provider);
         if ("chatgpt".equals(normalized)) {
             if (environment != null && "true".equalsIgnoreCase(environment.getProperty("xops.test-disable-chatgpt-oauth", "false"))) {
                 return false;
+            }
+            if (precheckedChatGptReady != null) {
+                return precheckedChatGptReady;
             }
             return ChatGptOAuthTextModelClient.isOAuthReady(environment);
         }

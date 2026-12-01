@@ -698,4 +698,120 @@ class EditorialDeliveryBoundaryTest {
             manual.shutdown();
         }
     }
+
+    @Test void failedQueueAndJournalWriteSelfHealsWithoutRestartAndUnblocksNextJob() {
+        var failWrites = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var failingMapper = new ObjectMapper() {
+            @Override public byte[] writeValueAsBytes(Object value) throws com.fasterxml.jackson.core.JsonProcessingException {
+                byte[] bytes = super.writeValueAsBytes(value);
+                if (failWrites.get() && new String(bytes, java.nio.charset.StandardCharsets.UTF_8).contains("99001")) {
+                    throw new com.fasterxml.jackson.core.JsonProcessingException("simulated disk full after X accept") {};
+                }
+                return bytes;
+            }
+        };
+        var config = new XOpsProperties();
+        config.setDiskCacheDir(directory.resolve("self-heal-queue").toString());
+        queue.shutdown();
+        queue = new ScheduledTweetService(config, failingMapper, auth, publisher, clock);
+        queue.setAssistantStore(store);
+
+        long t1 = clock.millis() + 60_000L;
+        var job1 = queue.createScheduledTweet("42", "owner", "评论 101", t1, "heal-1", List.of());
+        var job2 = queue.createScheduledTweet("42", "owner", "评论 202", t1 + 1_000L, "heal-2", List.of());
+
+        clock.now = clock.now.plusSeconds(65);
+        assertThrows(IllegalStateException.class, () -> queue.processDueJobsForAccount("42"));
+        assertEquals(1, requests.size());
+
+        // Disk recovers in-process WITHOUT restarting ScheduledTweetService or manually invoking reconcile.
+        failWrites.set(false);
+        queue.processDueJobsForAccount("42");
+
+        var byId = queue.listJobs("42", "owner").items().stream()
+                .collect(java.util.stream.Collectors.toMap(ScheduledTweetJob::id, j -> j));
+        assertEquals(ScheduledTweetStatus.PUBLISHED, byId.get(job1.id()).status());
+        assertEquals("99001", byId.get(job1.id()).publishedTweetId());
+        assertEquals(ScheduledTweetStatus.PUBLISHED, byId.get(job2.id()).status());
+        assertEquals("99002", byId.get(job2.id()).publishedTweetId());
+        assertEquals(List.of(new Post("评论 101", null), new Post("评论 202", null)), requests);
+    }
+
+    @Test void orphanedSendingAnd401TokenSaveFailureDoNotWedgeScheduledQueue() throws Exception {
+        // 1) Direct check: XOAuthService.invalidateRejectedWriteToken swallows tokenStore.save RuntimeException cleanly
+        var oauthProps = new XOpsProperties();
+        oauthProps.setDiskCacheDir(directory.resolve("oauth-save-fail").toString());
+        oauthProps.setOfficialProxyUrl("");
+        var tokenServer = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        tokenServer.createContext("/2/oauth2/token", exchange -> {
+            try (exchange) {
+                byte[] resp = "{\"access_token\":\"new-tok\",\"refresh_token\":\"new-rt\",\"expires_in\":7200,\"scope\":\"users.read tweet.read tweet.write offline.access\"}"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, resp.length);
+                exchange.getResponseBody().write(resp);
+            }
+        });
+        tokenServer.start();
+        oauthProps.setOfficialBaseUrl("http://127.0.0.1:" + tokenServer.getAddress().getPort() + "/2");
+        oauthProps.setOauthClientId("cid");
+        var realOAuth = new XOAuthService(oauthProps, mapper);
+        var failingStore = mock(com.xops.hub.store.XOAuthTokenStore.class);
+        long nowSec = Instant.now().getEpochSecond();
+        when(failingStore.load("42")).thenReturn(new com.xops.hub.store.XOAuthTokenStore.StoredOAuthToken(
+                "42", "owner", "rejected-tok", "rt-1", nowSec + 3600, XOAuthService.PUBLISH_OAUTH_SCOPE, nowSec));
+        doThrow(new IllegalStateException("disk full saving refreshed token")).when(failingStore).save(any());
+        org.springframework.test.util.ReflectionTestUtils.setField(realOAuth, "tokenStore", failingStore);
+        try {
+            String errMsg = realOAuth.invalidateRejectedWriteToken("42", "rejected-tok");
+            assertNotNull(errMsg);
+            assertFalse(errMsg.isBlank());
+        } finally {
+            tokenServer.stop(0);
+        }
+
+        // 2) ScheduledTweetService: 401 + invalidateRejectedWriteToken throwing + transient catch-block queue write failure
+        // must fail-closed recover orphaned SENDING once disk recovers and unblock subsequent jobs without double-sending.
+        var failFailedSave = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var failingMapper = new ObjectMapper() {
+            @Override public byte[] writeValueAsBytes(Object value) throws com.fasterxml.jackson.core.JsonProcessingException {
+                byte[] bytes = super.writeValueAsBytes(value);
+                if (failFailedSave.get() && new String(bytes, java.nio.charset.StandardCharsets.UTF_8).contains("\"status\":\"FAILED\"")) {
+                    throw new com.fasterxml.jackson.core.JsonProcessingException("simulated catch-block queue write failure") {};
+                }
+                return bytes;
+            }
+        };
+        var localPublisher = mock(XPublishClient.class);
+        when(localPublisher.createTweet(eq("local-token"), eq("触发401任务"), anyList()))
+                .thenThrow(new XPublishClient.XPublishException(401, "Unauthorized", false));
+        when(localPublisher.createTweet(eq("local-token"), eq("后续正常任务"), anyList()))
+                .thenReturn("99099");
+        when(auth.invalidateRejectedWriteToken("42", "local-token"))
+                .thenThrow(new IllegalStateException("unexpected token store failure"));
+
+        var config = new XOpsProperties();
+        config.setDiskCacheDir(directory.resolve("orphan-queue").toString());
+        queue.shutdown();
+        queue = new ScheduledTweetService(config, failingMapper, auth, localPublisher, clock);
+        queue.setAssistantStore(store);
+
+        long t1 = clock.millis() + 60_000L;
+        var job1 = queue.createScheduledTweet("42", "owner", "触发401任务", t1, "orphan-1", List.of());
+        var job2 = queue.createScheduledTweet("42", "owner", "后续正常任务", t1 + 1_000L, "orphan-2", List.of());
+
+        clock.now = clock.now.plusSeconds(65);
+        assertThrows(IllegalStateException.class, () -> queue.processDueJobsForAccount("42"));
+
+        // Disk recovers without restart: job1 transitions fail-closed out of SENDING -> OVERDUE_CONFIRM_REQUIRED, job2 publishes!
+        failFailedSave.set(false);
+        queue.processDueJobsForAccount("42");
+
+        var byId = queue.listJobs("42", "owner").items().stream()
+                .collect(java.util.stream.Collectors.toMap(ScheduledTweetJob::id, j -> j));
+        assertEquals(ScheduledTweetStatus.OVERDUE_CONFIRM_REQUIRED, byId.get(job1.id()).status());
+        assertEquals(ScheduledTweetStatus.PUBLISHED, byId.get(job2.id()).status());
+        assertEquals("99099", byId.get(job2.id()).publishedTweetId());
+        verify(localPublisher, times(1)).createTweet(eq("local-token"), eq("触发401任务"), anyList());
+        verify(localPublisher, times(1)).createTweet(eq("local-token"), eq("后续正常任务"), anyList());
+    }
 }

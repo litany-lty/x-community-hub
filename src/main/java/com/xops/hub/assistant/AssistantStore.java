@@ -194,6 +194,16 @@ public class AssistantStore {
             s.execute("CREATE INDEX IF NOT EXISTS rewrite_author_time ON rewrite_material_cache(author_id,published_at)");
             s.execute("CREATE INDEX IF NOT EXISTS rewrite_expiry ON rewrite_material_cache(published_at)");
             s.execute("""
+                    CREATE TABLE IF NOT EXISTS report_post_backoff(
+                        owner_id TEXT NOT NULL, post_id TEXT NOT NULL, retry_after INTEGER NOT NULL,
+                        PRIMARY KEY(owner_id,post_id))
+                    """);
+            s.execute("""
+                    CREATE INDEX IF NOT EXISTS history_material_by_author_time ON revisions(
+                        json_extract(data,'$.authorId'),json_extract(data,'$.publishedAt') DESC)
+                    WHERE kind='history_material'
+                    """);
+            s.execute("""
                     CREATE TABLE IF NOT EXISTS retained_topic_sources(
                         topic_id TEXT NOT NULL, ver INTEGER NOT NULL, material_id TEXT NOT NULL, PRIMARY KEY(topic_id, ver))
                     """);
@@ -1035,6 +1045,38 @@ public class AssistantStore {
             try(var p=c.prepareStatement("SELECT count(*) FROM heads WHERE kind=?")){
                 p.setString(1,kind); try(var r=p.executeQuery()){r.next(); return r.getLong(1);}
             } catch(SQLException e){throw failure(e);}
+        }
+
+        /** Archive IDs are leads for a live lookup. They never supply report rows or extend stream coverage. */
+        public Map<String, Long> missingReportPosts(String ownerId, Collection<String> storedIds, long fromMs,
+                long untilMs, long nowMs, int limit) {
+            var owner = ownerBinding();
+            if (owner == null || !owner.path("accountId").asText().equals(ownerId)) return Map.of();
+            var rows = query("""
+                    SELECT json_object('id',r.id,'at',json_extract(r.data,'$.publishedAt'))
+                    FROM revisions r JOIN heads h USING(kind,id,ver)
+                    WHERE r.kind='history_material' AND json_extract(r.data,'$.authorId')=?
+                      AND json_extract(r.data,'$.publishedAt') BETWEEN ? AND ?
+                      AND length(r.id) BETWEEN 1 AND 20 AND r.id NOT GLOB '*[^0-9]*'
+                      AND r.id NOT IN (SELECT value FROM json_each(?))
+                      AND NOT EXISTS (SELECT 1 FROM report_post_backoff b
+                          WHERE b.owner_id=? AND b.post_id=r.id AND b.retry_after>?)
+                    ORDER BY json_extract(r.data,'$.publishedAt') DESC,r.id LIMIT ?
+                    """, ownerId, fromMs, untilMs, mapper.valueToTree(storedIds).toString(), ownerId, nowMs, limit);
+            Map<String, Long> result = new LinkedHashMap<>();
+            for (var row : rows) result.put(row.path("id").asText(), row.path("at").asLong() / 1000);
+            return result;
+        }
+
+        public void deferReportPosts(String ownerId, Set<String> unavailable, Set<String> confirmedAbsent, long nowMs) {
+            update("DELETE FROM report_post_backoff WHERE retry_after<=?", nowMs);
+            for (String id : unavailable) {
+                Duration backoff = confirmedAbsent.contains(id) ? Duration.ofDays(1) : Duration.ofHours(1);
+                update("""
+                        INSERT INTO report_post_backoff(owner_id,post_id,retry_after) VALUES(?,?,?)
+                        ON CONFLICT(owner_id,post_id) DO UPDATE SET retry_after=max(retry_after,excluded.retry_after)
+                        """, ownerId, id, nowMs + backoff.toMillis());
+            }
         }
 
         long countHistory(String kind, String accountId) {

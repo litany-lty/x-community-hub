@@ -385,12 +385,27 @@ public class AutoRepostService {
         return next.put("status", "SKIPPED").put("reason", reason);
     }
 
+    private static boolean isPendingAutoRepostRetryStatus(String status) {
+        return "FAILED".equals(status) || WAITING_FOR_WINDOW.contains(status);
+    }
+
+    private static boolean isActivePendingAutoRetry(ObjectNode rec) {
+        if (rec == null || rec.path("autoRetryAt").asLong(0L) <= 0L) return false;
+        String status = rec.path("status").asText("");
+        return isPendingAutoRepostRetryStatus(status)
+                || ("EVALUATING".equals(status) && rec.path("automaticRetryRunning").asBoolean(false));
+    }
+
+    private static ObjectNode clearAutoRetryFields(ObjectNode rec) {
+        rec.remove(List.of("autoRetryAt", "automaticRetryRunning", "budgetDeferred"));
+        return rec;
+    }
+
     int countPendingAutoRepostRetries() {
         return store.tx(tx -> {
             int count = 0;
             for (ObjectNode rec : tx.all("auto_repost")) {
-                if (rec.path("autoRetryAt").asLong(0L) > 0L
-                        && !QUOTE_DELIVERY_STATUSES.contains(rec.path("status").asText(""))) {
+                if (isActivePendingAutoRetry(rec)) {
                     count++;
                 }
             }
@@ -420,7 +435,11 @@ public class AutoRepostService {
 
                 long retryAt = rec.path("autoRetryAt").asLong(0L);
                 if (retryAt > 0L) {
-                    if (isAutoRepostRetryStale(tx, id, rec, nowMs)) {
+                    if (!isActivePendingAutoRetry(rec)) {
+                        tx.put("auto_repost", id, clearAutoRetryFields(rec.deepCopy()));
+                        discardedRetryIds.add(id);
+                        canceled++;
+                    } else if (isAutoRepostRetryStale(tx, id, rec, nowMs)) {
                         String reason = isArchiveFallbackRepost(rec)
                                 ? "历史回溯候选不进入延迟重试队列，已自动取消"
                                 : "原帖或重试等待已超过 48 小时时效窗口，已自动取消重试";
@@ -615,7 +634,8 @@ public class AutoRepostService {
                 throw interrupted;
             }
             ObjectNode result = store.tx(tx -> tx.get("auto_repost", id));
-            if (result != null && WAITING_FOR_WINDOW.contains(result.path("status").asText()))
+            if (result != null && result.path("autoRetryAt").asLong(0L) > 0L
+                    && WAITING_FOR_WINDOW.contains(result.path("status").asText()))
                 deferRepostRetry(id, result.path("status").asText(), result.path("autoRetryAt").asLong(), result.path("reason").asText());
         }, executor).join();
     }
@@ -843,12 +863,13 @@ public class AutoRepostService {
                     store.tx(tx -> {
                         ObjectNode rec = tx.get("auto_repost", id);
                         if (rec != null) {
-                            tx.put("auto_repost", id, rec.deepCopy()
+                            tx.put("auto_repost", id, clearAutoRetryFields(rec.deepCopy())
                                     .put("status", "FAILED")
                                     .put("error", "关联原始素材不存在，无法重新判定"));
                         }
                         return null;
                     });
+                    if (paidGate != null) paidGate.discardRetry("auto-repost:" + id);
                 } else {
                     evaluateAndPublish(
                             id,
@@ -3748,8 +3769,7 @@ public class AutoRepostService {
         return store.tx(tx -> {
             int pendingRetries = 0;
             for (ObjectNode rec : tx.all("auto_repost")) {
-                String st = rec.path("status").asText("");
-                if (rec.path("autoRetryAt").asLong(0L) > 0L && !QUOTE_DELIVERY_STATUSES.contains(st)) {
+                if (isActivePendingAutoRetry(rec)) {
                     pendingRetries++;
                 }
             }
@@ -3762,7 +3782,7 @@ public class AutoRepostService {
                 String st = rec.path("status").asText("");
                 if (Set.of("AUTH_REQUIRED", "UNCERTAIN").contains(st)
                         || rec.path("budgetDeferred").asBoolean(false)
-                        || rec.path("autoRetryAt").asLong(0L) > 0L) {
+                        || isActivePendingAutoRetry(rec)) {
                     return true;
                 }
             }
@@ -4571,13 +4591,14 @@ public class AutoRepostService {
             store.tx(tx -> {
                 ObjectNode rec = tx.get("auto_repost", materialId);
                 if (rec != null && "EVALUATING".equals(rec.path("status").asText())) {
-                    tx.put("auto_repost", materialId, rec.deepCopy()
+                    tx.put("auto_repost", materialId, clearAutoRetryFields(rec.deepCopy())
                             .put("status", "JUDGE_FAILED")
                             .put("evaluatedAt", clock.millis())
                             .put("error", safeError(ex)));
                 }
                 return null;
             });
+            if (paidGate != null) paidGate.discardRetry("auto-repost:" + materialId);
             return;
         }
 
@@ -4586,7 +4607,7 @@ public class AutoRepostService {
             store.tx(tx -> {
                 ObjectNode rec = authorizedRepostAtStage(tx, materialId, ownerId, "EVALUATING");
                 if (rec != null) {
-                    ObjectNode next = applyJudgment(rec.deepCopy(), judgment, evaluatedAt);
+                    ObjectNode next = clearAutoRetryFields(applyJudgment(rec.deepCopy(), judgment, evaluatedAt));
                     if (!unlimitedMode && onlyDirectPassAllowed && !PiAgentViralJudge.isDirectPassCategory(judgment.category())) {
                         tx.put("auto_repost", materialId, next
                                 .put("status", "SKIPPED_AUTHOR_COOLDOWN")
@@ -4603,6 +4624,7 @@ public class AutoRepostService {
                 }
                 return null;
             });
+            if (paidGate != null) paidGate.discardRetry("auto-repost:" + materialId);
             return;
         }
 
@@ -4611,12 +4633,13 @@ public class AutoRepostService {
             store.tx(tx -> {
                 ObjectNode rec = authorizedRepostAtStage(tx, materialId, ownerId, "EVALUATING");
                 if (rec != null) {
-                    tx.put("auto_repost", materialId, applyJudgment(rec.deepCopy(), judgment, evaluatedAt)
+                    tx.put("auto_repost", materialId, clearAutoRetryFields(applyJudgment(rec.deepCopy(), judgment, evaluatedAt))
                             .put("status", "FAILED")
                             .put("error", "生成的附带评述为空，已中止自动转发"));
                 }
                 return null;
             });
+            if (paidGate != null) paidGate.discardRetry("auto-repost:" + materialId);
             return;
         }
 
@@ -5199,7 +5222,8 @@ public class AutoRepostService {
             if (dailyLimitPreventsSend(tx, rec, "auto_repost", materialId)) return null;
             String resolvedQuoteId = resolveMaterialQuoteTweetId(tx, materialId, rec);
             if (resolvedQuoteId == null) {
-                ObjectNode failed = judgment != null ? applyJudgment(rec.deepCopy(), judgment, evaluatedAt) : rec.deepCopy();
+                ObjectNode failed = clearAutoRetryFields(
+                        judgment != null ? applyJudgment(rec.deepCopy(), judgment, evaluatedAt) : rec.deepCopy());
                 tx.put("auto_repost", materialId, failed
                         .put("status", "FAILED")
                         .put("commentText", commentText)
@@ -5364,6 +5388,9 @@ public class AutoRepostService {
         if ("auto_repost".equals(table) && isUnlimitedRepostRecord(tx, rec)) return false;
         int limit = Math.max(1, AssistantWorkflow.settings(tx).path("autoRepostDailyLimit").asInt(DEFAULT_DAILY_LIMIT));
         if (autoPublicationsToday(tx, clock.millis()) < limit) return false;
+        if ("auto_repost".equals(table)) {
+            clearAutoRetryFields(rec);
+        }
         tx.put(table, materialId, rec.put("status", "SKIPPED_LIMIT").put("reason", "已达当日自动发布上限"));
         return true;
     }

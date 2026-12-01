@@ -21,6 +21,72 @@ import static org.assertj.core.api.Assertions.assertThat;
 class DailyMetricRefreshTest {
     @TempDir Path temp;
 
+    @ParameterizedTest
+    @ValueSource(strings = {"warm", "cold", "silent"})
+    void coveredOwnerWindowRecoversOnlyLiveArchivedIdsEvenWhenSearchReturnsNothing(String mode) throws Exception {
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        var archive = new com.xops.hub.assistant.AssistantStore(temp.resolve("assistant"), mapper);
+        String ownerId = com.xops.hub.model.AuthorIdentity.ARCHIVE_ACCOUNT_ID;
+        var owner = new XUserSummary(ownerId, "elidlicom", "Owner", "", "", false, 0, 0, 0, "");
+        Instant anchor = Instant.now().minusSeconds(60);
+        Instant posted = anchor.minusSeconds(7200);
+        var coverage = List.of(new long[]{anchor.minusSeconds(31 * 86400L).getEpochSecond(), anchor.getEpochSecond()});
+        var stored = AccountStore.merge(null, owner, anchor, List.of(), List.of(), coverage, coverage, null);
+        var live = new LinkedHashSet<String>();
+        for (int i = 0; i < 18; i++) live.add(String.valueOf(8100 + i));
+        var missing = List.of("8201", "8202", "8203", "8204", "8205", "8206");
+        var candidates = new ArrayList<>(live);
+        candidates.addAll(missing);
+        archive.tx(tx -> {
+            tx.put("meta", "owner", mapper.createObjectNode().put("accountId", ownerId).put("username", "elidlicom"));
+            for (String id : candidates) {
+                tx.put("history_material", id, mapper.createObjectNode().put("authorId", ownerId)
+                        .put("publishedAt", posted.toEpochMilli()).put("kind", id.equals("8117") ? "QUOTE" : "REPLY"));
+            }
+            tx.put("history_material", "8300", mapper.createObjectNode().put("authorId", "someone-else")
+                    .put("username", "elidlicom").put("publishedAt", posted.toEpochMilli()));
+            return null;
+        });
+        var requested = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        try (var f = new ExactFollowProviderTest().new Fixture(uri -> {
+            if (uri.getPath().endsWith("/info")) return ok("{\"data\":{\"id\":\"" + ownerId + "\",\"userName\":\"elidlicom\"}}");
+            if (uri.getPath().endsWith("/tweets")) {
+                var ids = List.of(URLDecoder.decode(uri.getRawQuery(), StandardCharsets.UTF_8).substring("tweet_ids=".length()).split(","));
+                requested.addAll(ids);
+                var rows = mapper.createArrayNode();
+                for (String id : ids) {
+                    if (!live.contains(id) && !id.equals("8201") && !id.equals("8202")) continue;
+                    var row = rows.addObject().put("id", id).put("createdAt", posted.toString()).put("text", "fixture")
+                            .put("viewCount", 18).put("likeCount", 1).put("replyCount", 0)
+                            .put("retweetCount", 0).put("quoteCount", 0).put("bookmarkCount", 0);
+                    if (id.equals("8117")) row.putObject("quoted_tweet").putObject("author").put("userName", "peer");
+                    else row.put("isReply", true).put("inReplyToUsername", "peer");
+                    if (!id.equals("8202")) row.putObject("author")
+                            .put("id", id.equals("8201") ? "wrong-id" : ownerId).put("userName", "elidlicom");
+                }
+                return ok("{\"tweets\":" + rows + "}");
+            }
+            return ok("{\"tweets\":[],\"has_next_page\":false}");
+        })) {
+            f.properties.setDiskCacheDir(temp.resolve("report").toString());
+            var provider = new TwitterApiIoProvider(f.properties, mapper, f.pool);
+            org.springframework.test.util.ReflectionTestUtils.setField(provider, "ownerStore", archive);
+            var first = switch (mode) {
+                case "cold" -> provider.syncStoreByHours("elidlicom", null, 24, true, true, null, ownerId);
+                case "silent" -> provider.syncStoreSilentHistoryStep("elidlicom", stored, 3, ownerId);
+                default -> provider.syncStoreByHours("elidlicom", stored, 24, true, true, null, ownerId);
+            };
+            assertThat(first.store().tweets()).extracting(AccountStore.StoredTweet::id).containsExactlyInAnyOrderElementsOf(live);
+            assertThat(first.store().tweets()).filteredOn(t -> t.kind() == 'R').hasSize(17);
+            assertThat(first.store().tweets()).filteredOn(t -> t.kind() == 'Q').hasSize(1);
+            assertThat(requested).containsExactlyInAnyOrderElementsOf(candidates);
+            requested.clear();
+            var second = provider.syncStoreByHours("elidlicom", first.store(), 24, false, true, null, ownerId);
+            assertThat(second.store().tweets()).hasSize(18);
+            assertThat(requested).doesNotContainAnyElementsOf(missing);
+        }
+    }
+
     @Test void incrementalDailySearchNeverRequeriesCoveredHistoryAndRejectsForeignRows() throws Exception {
         Instant oldSync = Instant.now().minusSeconds(7200);
         var self = new XUserSummary("self-id", "self", "Self", "", "", false, 0, 0, 0, "");

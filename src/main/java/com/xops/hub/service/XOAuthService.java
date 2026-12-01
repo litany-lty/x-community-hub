@@ -10,6 +10,8 @@ import com.xops.hub.provider.UpstreamBudgetGuard;
 import com.xops.hub.provider.XDataProviderException;
 import com.xops.hub.store.XOAuthTokenStore;
 import com.xops.hub.store.XOAuthTokenStore.StoredOAuthToken;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -38,6 +40,7 @@ import java.util.concurrent.ConcurrentHashMap;
 @Service
 public class XOAuthService {
 
+    private static final Logger log = LoggerFactory.getLogger(XOAuthService.class);
     public static final String LOGIN_OAUTH_SCOPE = "users.read tweet.read";
     public static final String PUBLISH_OAUTH_SCOPE = "users.read tweet.read tweet.write media.write offline.access";
     public static final String DEFAULT_OAUTH_SCOPE = LOGIN_OAUTH_SCOPE;
@@ -347,6 +350,9 @@ public class XOAuthService {
                 return null;
             } catch (XDataProviderException ex) {
                 return ex.getMessage();
+            } catch (RuntimeException ex) {
+                log.warn("Failed to persist refreshed X OAuth write token for account {}: {}", accountId, ex.getMessage());
+                return "刷新后的 X 发推令牌保存失败，请稍后重试";
             }
         }
     }

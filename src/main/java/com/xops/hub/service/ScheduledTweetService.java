@@ -164,6 +164,9 @@ public class ScheduledTweetService {
     private final Clock clock;
     private final Object[] accountLocks;
     private final Set<String> dispatchingAccounts = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<String, AcceptedDelivery> pendingAcceptedDeliveries = new ConcurrentHashMap<>();
+    private final Set<String> activeSendingJobIds = ConcurrentHashMap.newKeySet();
+    private final Set<String> orphanedSendingJobIds = ConcurrentHashMap.newKeySet();
     private final ExecutorService dispatchExecutor;
     private final AtomicBoolean bootRecovered = new AtomicBoolean(false);
     private final Object mediaSpaceLock = new Object();
@@ -340,7 +343,7 @@ public class ScheduledTweetService {
         long latestRevokedGrantMs = 0L;
         synchronized (accountLock(accountId)) {
             QueueStorage queue = loadQueueLocked(accountId, username);
-            if (promoteOverdueLocked(queue, nowMs)) {
+            if (promoteOverdueLocked(queue, nowMs) | recoverOrphanedSendingLocked(queue, nowMs)) {
                 saveQueueLocked(queue);
             }
             items = new ArrayList<>(queue.jobs());
@@ -1165,6 +1168,9 @@ public class ScheduledTweetService {
         validateSafeId(accountId, "accountId");
         ensureBootRecovery();
         while (!Thread.currentThread().isInterrupted()) {
+            if (assistantStore != null && !orphanedSendingJobIds.isEmpty()) {
+                reconcileOwnerDeliveryGuards(accountId);
+            }
             ScheduledTweetJob claimed = claimNextExecutableJob(accountId);
             if (claimed == null) {
                 return;
@@ -1202,6 +1208,7 @@ public class ScheduledTweetService {
             QueueStorage queue = loadQueueLocked(accountId, "");
             long nowMs = clock.millis();
             boolean changed = promoteOverdueLocked(queue, nowMs);
+            changed |= recoverOrphanedSendingLocked(queue, nowMs);
             if (queue.jobs().stream().anyMatch(job -> job.status() == ScheduledTweetStatus.SENDING)) {
                 if (changed) saveQueueLocked(queue);
                 return null;
@@ -1234,6 +1241,8 @@ public class ScheduledTweetService {
             ScheduledTweetJob claimed = queue.jobs().get(candidateIdx).markSending(nowMs);
             queue.jobs().set(candidateIdx, claimed);
             saveQueueLocked(queue);
+            orphanedSendingJobIds.remove(claimed.id());
+            activeSendingJobIds.add(claimed.id());
             return claimed;
         }
     }
@@ -1354,14 +1363,19 @@ public class ScheduledTweetService {
             }
         } catch (Exception ex) {
             if (accepted != null) {
-                // The platform supplied an ID. A local write error must never reopen the send or allow a negative decision.
+                // The platform supplied an ID. Retain it in memory and SQLite until the queue file accepts the transition.
+                pendingAcceptedDeliveries.put(claimed.id(), accepted);
                 reconcileDelivery(accepted.published(claimed));
                 log.warn("Could not finish saving the accepted scheduled post {}", claimed.id(), ex);
                 return;
             }
             String invalidatedAuthMsg = null;
             if (ex instanceof XPublishException pex && pex.getStatusCode() == 401) {
-                invalidatedAuthMsg = oauthService.invalidateRejectedWriteToken(accountId, usedAccessToken);
+                try {
+                    invalidatedAuthMsg = oauthService.invalidateRejectedWriteToken(accountId, usedAccessToken);
+                } catch (RuntimeException authSaveEx) {
+                    log.warn("Failed to invalidate rejected write token for account {}: {}", accountId, authSaveEx.getMessage());
+                }
             }
             long failMs = clock.millis();
             boolean uncertain = ex instanceof XPublishException pex ? pex.isDeliveryUncertain() : dispatchedToTweetEndpoint.get();
@@ -1399,13 +1413,19 @@ public class ScheduledTweetService {
                 saveQueueLocked(queue);
             }
         } finally {
-            if (assistantStore != null) {
-                ScheduledTweetJob finished;
+            activeSendingJobIds.remove(claimed.id());
+            ScheduledTweetJob finished = null;
+            boolean stillSending = true;
+            try {
                 synchronized (accountLock(accountId)) {
                     finished = findJob(loadQueueLocked(accountId, ""), claimed.id());
                 }
-                if (finished != null) reconcileDelivery(finished);
+                stillSending = finished != null && finished.status() == ScheduledTweetStatus.SENDING;
+            } finally {
+                if (stillSending) orphanedSendingJobIds.add(claimed.id());
+                else orphanedSendingJobIds.remove(claimed.id());
             }
+            if (assistantStore != null && finished != null) reconcileDelivery(finished);
         }
     }
 
@@ -1432,15 +1452,18 @@ public class ScheduledTweetService {
     private void reconcileOwnerDeliveryGuards(String accountId, boolean restoreHistorical) {
         if (assistantStore == null || accountId == null || accountId.isBlank() || !assistantStore.isOwner(accountId)) return;
         Set<String> pending = assistantStore.pendingScheduledJobs(accountId);
-        if (!restoreHistorical && pending.isEmpty()) return;
         List<ScheduledTweetJob> jobs;
         synchronized (accountLock(accountId)) {
             var queue = loadQueueLocked(accountId, "");
+            boolean hasSending = queue.jobs().stream().anyMatch(job -> job.status() == ScheduledTweetStatus.SENDING);
+            if (!restoreHistorical && pending.isEmpty() && !hasSending) return;
             jobs = new ArrayList<>(queue.jobs());
             jobs.addAll(queue.assistantReceipts().values());
         }
-        jobs.stream().filter(job -> pending.contains(job.id()) || (restoreHistorical
-                && (job.uncertainDelivery() || job.status() == ScheduledTweetStatus.SENDING || job.status() == ScheduledTweetStatus.PUBLISHED))).forEach(this::reconcileDelivery);
+        jobs.stream().filter(job -> pending.contains(job.id())
+                || job.status() == ScheduledTweetStatus.SENDING
+                || (restoreHistorical && (job.uncertainDelivery() || job.status() == ScheduledTweetStatus.PUBLISHED)))
+                .forEach(this::reconcileDelivery);
     }
 
     private void checkDeliveryBeforeEnqueue(String accountId, String requestId, AssistantSource source,
@@ -1555,6 +1578,34 @@ public class ScheduledTweetService {
         } catch (IOException ex) {
             throw new XPublishException(500, "读取本地暂存图片失败：" + ex.getMessage(), ex, false);
         }
+    }
+
+    private boolean recoverOrphanedSendingLocked(QueueStorage queue, long nowMs) {
+        if (orphanedSendingJobIds.isEmpty()) {
+            return false;
+        }
+        boolean changed = false;
+        for (int i = 0; i < queue.jobs().size(); i++) {
+            ScheduledTweetJob job = queue.jobs().get(i);
+            if (job.status() == ScheduledTweetStatus.SENDING
+                    && !activeSendingJobIds.contains(job.id())
+                    && orphanedSendingJobIds.contains(job.id())) {
+                boolean uncertain = job.postRequestDispatched();
+                String err = uncertain
+                        ? "发送收尾写盘异常且请求已发出，请先查看 X 主页确认未发出后再点击确认补发"
+                        : "发送状态落盘异常中断，二次确认后将自动补发";
+                queue.jobs().set(i, job.markOverdueConfirmRequired(
+                        OverdueReason.INTERRUPTED_SENDING,
+                        uncertain,
+                        UUID.randomUUID().toString(),
+                        err,
+                        nowMs
+                ));
+                orphanedSendingJobIds.remove(job.id());
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     private boolean promoteOverdueLocked(QueueStorage queue, long nowMs) {
@@ -1719,21 +1770,35 @@ public class ScheduledTweetService {
 
     private void restoreAcceptedDeliveries(QueueStorage queue) throws IOException {
         Path directory = resolveAccountDir(queue.accountId()).resolve("scheduled-receipts");
-        if (!Files.isDirectory(directory)) return;
         List<Path> consumed = new ArrayList<>();
+        List<Map.Entry<String, AcceptedDelivery>> consumedMemory = new ArrayList<>();
         boolean changed = false;
-        try (var files = Files.newDirectoryStream(directory, "*.json")) {
-            for (Path file : files) {
-                var accepted = objectMapper.readValue(file.toFile(), AcceptedDelivery.class);
-                if (accepted.job() == null || !queue.accountId().equals(accepted.job().accountId())
-                        || !file.getFileName().toString().equals(accepted.job().id() + ".json")
-                        || accepted.receipt() == null || accepted.receipt().tweetId() == null)
-                    throw new IOException("定时推文成功回执与排期不匹配");
-                changed |= applyAcceptedDelivery(queue, accepted);
-                consumed.add(file);
+        if (Files.isDirectory(directory)) {
+            try (var files = Files.newDirectoryStream(directory, "*.json")) {
+                for (Path file : files) {
+                    var accepted = objectMapper.readValue(file.toFile(), AcceptedDelivery.class);
+                    if (accepted.job() == null || !queue.accountId().equals(accepted.job().accountId())
+                            || !file.getFileName().toString().equals(accepted.job().id() + ".json")
+                            || accepted.receipt() == null || accepted.receipt().tweetId() == null)
+                        throw new IOException("定时推文成功回执与排期不匹配");
+                    changed |= applyAcceptedDelivery(queue, accepted);
+                    consumed.add(file);
+                }
             }
         }
+        for (var entry : pendingAcceptedDeliveries.entrySet()) {
+            AcceptedDelivery accepted = entry.getValue();
+            if (accepted == null || accepted.job() == null || !queue.accountId().equals(accepted.job().accountId())) {
+                continue;
+            }
+            changed |= applyAcceptedDelivery(queue, accepted);
+            consumedMemory.add(entry);
+        }
         if (changed) saveQueueLocked(queue);
+        for (var entry : consumedMemory) {
+            pendingAcceptedDeliveries.remove(entry.getKey(), entry.getValue());
+            orphanedSendingJobIds.remove(entry.getKey());
+        }
         for (Path file : consumed) {
             try { Files.deleteIfExists(file); }
             catch (IOException ex) { log.warn("Could not remove an applied scheduled receipt {}", file.getFileName(), ex); }

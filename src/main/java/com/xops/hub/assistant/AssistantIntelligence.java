@@ -62,11 +62,17 @@ public final class AssistantIntelligence {
         this(mapper, environment, twitterProvider, null);
     }
 
+    public AssistantIntelligence(ObjectMapper mapper, Environment environment,
+                                 TwitterApiIoProvider twitterProvider, AssistantStore store) {
+        this(mapper, environment, twitterProvider, store, null);
+    }
+
     @Autowired
     public AssistantIntelligence(ObjectMapper mapper, Environment environment,
                                  @Autowired(required = false) TwitterApiIoProvider twitterProvider,
-                                 @Autowired(required = false) AssistantStore store) {
-        this(mapper, environment, store, createClients(mapper, environment, store), false,
+                                 @Autowired(required = false) AssistantStore store,
+                                 @Autowired(required = false) PiAgentViralJudge sharedPiJudge) {
+        this(mapper, environment, store, createClients(mapper, environment, store, sharedPiJudge), false,
                 new SafeHttpTextSourceReader(environment == null ? null : environment.getProperty(SafeHttpTextSourceReader.DOH_URL_ENV)),
                 twitterProvider == null ? null : twitterProvider::fetchArticleText);
     }
@@ -102,7 +108,8 @@ public final class AssistantIntelligence {
         sourceReadPool.shutdownNow();
     }
 
-    private static ClientBundle createClients(ObjectMapper mapper, Environment environment, AssistantStore store) {
+    private static ClientBundle createClients(ObjectMapper mapper, Environment environment, AssistantStore store,
+                                              PiAgentViralJudge sharedPiJudge) {
         var transport = new JavaNetModelTransport(mapper);
         java.util.function.Function<String, String> credential =
                 ref -> AssistantConnection.resolveSecret(store, environment, ref);
@@ -111,7 +118,7 @@ public final class AssistantIntelligence {
         var gemini = new GeminiTextModelClient(mapper, transport, credential);
         var openAi = new OpenAiTextModelClient(mapper, transport, credential);
         var commandCode = new CommandCodeTextModelClient(mapper, transport, credential::apply);
-        var piBridge = new PiAgentViralJudge(mapper, environment);
+        var piBridge = sharedPiJudge != null ? sharedPiJudge : new PiAgentViralJudge(mapper, environment);
         var chatGpt = new ChatGptOAuthTextModelClient(mapper, piBridge);
         TextModelClient router = new TextModelClient() {
             @Override

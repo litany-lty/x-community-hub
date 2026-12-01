@@ -58,13 +58,15 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
         this.oauthBridge = oauthBridge;
     }
 
+    private static final ObjectMapper SHARED_PROBE_MAPPER = new ObjectMapper();
+
     public static boolean isBinaryInstalled(Environment environment) {
-        PiAgentViralJudge probe = new PiAgentViralJudge(new ObjectMapper(), environment);
+        PiAgentViralJudge probe = new PiAgentViralJudge(SHARED_PROBE_MAPPER, environment);
         return !probe.resolveCodexBinary().isBlank() || !probe.resolvePiBinary().isBlank();
     }
 
     public static boolean isOAuthReady(Environment environment) {
-        PiAgentViralJudge probe = new PiAgentViralJudge(new ObjectMapper(), environment);
+        PiAgentViralJudge probe = new PiAgentViralJudge(SHARED_PROBE_MAPPER, environment);
         return probe.checkAuth(false).path("ready").asBoolean(false);
     }
 
@@ -364,25 +366,26 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
         if (piBin.isBlank()) {
             throw new ModelCallException("未检测到 PI Agent (pi) CLI", false, false, requestId);
         }
-        List<String> cmd = new ArrayList<>(List.of(
-                piBin, "-p",
-                "--no-session", "--no-tools", "--no-extensions", "--no-mcp",
-                "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-approve",
-                "--provider", PiAgentViralJudge.DEFAULT_PI_PROVIDER,
-                "--thinking", modelSpec.reasoningEffort()
-        ));
-        if (!request.systemText().isBlank()) {
-            cmd.add("--system-prompt");
-            cmd.add(request.systemText());
-        }
-        if (!modelSpec.modelId().isBlank()) {
-            cmd.add("--model");
-            cmd.add(modelSpec.modelId());
-        }
-        cmd.add("--");
-        cmd.add(request.userText());
+        List<Path> tempDirs = new ArrayList<>();
         try {
-            PiAgentViralJudge.CliResult res = oauthBridge.runCli(cmd, "", timeout);
+            List<String> cmd = new ArrayList<>(List.of(
+                    piBin, "-p",
+                    "--no-session", "--no-tools", "--no-extensions", "--no-mcp",
+                    "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-approve",
+                    "--provider", PiAgentViralJudge.DEFAULT_PI_PROVIDER,
+                    "--thinking", modelSpec.reasoningEffort()
+            ));
+            PiAgentViralJudge.addPiPromptFlag(cmd, "--system-prompt", request.systemText(), tempDirs);
+            if (!modelSpec.modelId().isBlank()) {
+                cmd.add("--model");
+                cmd.add(modelSpec.modelId());
+            }
+            String userText = request.userText() == null ? "" : request.userText();
+            if (userText.isBlank()) {
+                cmd.add("--");
+                cmd.add("");
+            }
+            PiAgentViralJudge.CliResult res = oauthBridge.runCli(cmd, userText, timeout);
             if (res.exitCode() != 0) {
                 String err = !res.stderr().isBlank() ? res.stderr() : res.stdout();
                 throw new ModelCallException("PI Agent (ChatGPT OAuth) 调用异常：" + truncate(err, 220), true, false, requestId);
@@ -393,6 +396,8 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
             throw new ModelCallException("PI Agent 调用被中断", true, true, requestId);
         } catch (IOException ioe) {
             throw new ModelCallException("PI Agent 进程异常：" + ioe.getMessage(), true, true, requestId);
+        } finally {
+            PiAgentViralJudge.cleanupTempDirs(tempDirs);
         }
     }
 
