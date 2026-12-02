@@ -409,6 +409,75 @@ class FxTwitterClientTest {
     }
 
     @Test
+    void concurrentSearchesAtEndOfCooldownSendOneRecoveryProbe() throws Exception {
+        pool.shutdown();
+        properties.setApiPoolCoreSize(2);
+        properties.setApiPoolMaxSize(2);
+        pool = new SharedApiExecutor(properties);
+        client = new FxTwitterClient(properties, mapper, pool);
+        String search = searchUrl("from:Self", "");
+        handler = exchange -> new Reply(503, "search unavailable");
+        assertFailed(search);
+        ReflectionTestUtils.setField(client, "searchDisabledUntilEpochMs", System.currentTimeMillis() - 1);
+        CountDownLatch arrived = new CountDownLatch(1), release = new CountDownLatch(1);
+        var hits = new java.util.concurrent.atomic.AtomicInteger();
+        handler = exchange -> {
+            if (hits.incrementAndGet() == 1) {
+                arrived.countDown();
+                try {
+                    if (!release.await(4, TimeUnit.SECONDS)) throw new AssertionError("recovery probe was never released");
+                } catch (InterruptedException ex) { throw new AssertionError(ex); }
+            }
+            return json(page(""));
+        };
+        var deadline = Instant.now().plusSeconds(8);
+        var first = client.fetchAsync("https://paid.example" + search, deadline, new AtomicBoolean());
+        var alsoStarted = new AtomicBoolean();
+        try {
+            assertThat(arrived.await(2, TimeUnit.SECONDS)).isTrue();
+            var other = client.fetchAsync("https://paid.example/twitter/user/mentions?userName=Other", deadline, alsoStarted);
+            assertThatThrownBy(() -> other.get(2, TimeUnit.SECONDS)).hasRootCauseInstanceOf(XDataProviderException.class);
+            assertThat(alsoStarted).isFalse();
+            assertThat(hits).hasValue(1);
+        } finally { release.countDown(); }
+        assertThat(first.get(2, TimeUnit.SECONDS).path("tweets").isArray()).isTrue();
+        fetch("/twitter/user/mentions?userName=Other", new AtomicBoolean());
+        assertThat(hits).hasValue(2);
+    }
+
+    @Test
+    void queuedSearchChecksSharedCooldownBeforeSendingAndManualRefreshCanRecover() throws Exception {
+        CountDownLatch arrived = new CountDownLatch(1), release = new CountDownLatch(1);
+        handler = exchange -> {
+            arrived.countDown();
+            try {
+                if (!release.await(3, TimeUnit.SECONDS)) throw new AssertionError("search was never released");
+            } catch (InterruptedException ex) {
+                throw new AssertionError(ex);
+            }
+            return new Reply(503, "{\"code\":503,\"message\":\"search unavailable\"}");
+        };
+        var deadline = Instant.now().plusSeconds(8);
+        String firstUrl = "https://paid.example" + searchUrl("from:Self", "");
+        String nextUrl = "https://paid.example/twitter/user/mentions?userName=Self";
+        var first = client.fetchAsync(firstUrl, deadline, new AtomicBoolean());
+        var queuedStarted = new AtomicBoolean();
+        CompletableFuture<JsonNode> queued;
+        try {
+            assertThat(arrived.await(2, TimeUnit.SECONDS)).isTrue();
+            queued = client.fetchAsync(nextUrl, deadline, queuedStarted);
+        } finally { release.countDown(); }
+        assertThatThrownBy(first::join).hasRootCauseInstanceOf(XDataProviderException.class);
+        assertThatThrownBy(queued::join).hasRootCauseInstanceOf(XDataProviderException.class);
+        assertThat(seen).hasSize(1);
+        assertThat(queuedStarted).isFalse();
+        client.resetCircuitForActiveSync();
+        handler = exchange -> json(page(""));
+        assertThat(fetch("/twitter/user/mentions?userName=Self", new AtomicBoolean()).path("tweets").isArray()).isTrue();
+        assertThat(seen).hasSize(2);
+    }
+
+    @Test
     void search503UnavailableOpensSearchCircuitBreakerWhileKeepingProfileAndStatusEnabled() throws Exception {
         String search = searchUrl("from:Self since_time:190 until_time:220", "");
         handler = exchange -> {

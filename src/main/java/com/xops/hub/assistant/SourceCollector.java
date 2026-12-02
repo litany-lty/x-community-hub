@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.xops.hub.model.RawSnapshotModels.XUserSummary;
+import com.xops.hub.model.RawSnapshotModels.InboundKind;
 import com.xops.hub.model.RawSnapshotModels.TweetKind;
 import com.xops.hub.provider.PaidCapabilityGate;
 import com.xops.hub.provider.TwitterApiIoProvider;
@@ -14,7 +15,10 @@ import com.xops.hub.provider.TwitterApiIoProvider.TextInteractionPage;
 import com.xops.hub.provider.UpstreamBudgetGuard;
 import com.xops.hub.provider.XDataProviderException;
 import com.xops.hub.service.CommunityHubService;
+import com.xops.hub.store.AccountStore;
 import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -24,6 +28,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -36,6 +41,8 @@ import java.util.regex.Pattern;
 
 @Service
 public class SourceCollector {
+    private static final Logger log = LoggerFactory.getLogger(SourceCollector.class);
+
     static boolean belongsToSource(ObjectNode material, String sourceId) {
         return material != null && sourceId != null && !sourceId.isBlank()
                 && sourceId.equals(material.path("authorId").asText(""));
@@ -54,6 +61,8 @@ public class SourceCollector {
     private static final Pattern RULE_DAY_PATTERN = Pattern.compile(
             "(?i)(?:(\\d+|一|二|两|三|四|五|六|七|十)\\s*(?:天|日|d|days?)\\s*(?:以?内)|(?:最近|近)\\s*(\\d+|一|二|两|三|四|五|六|七|十)\\s*(?:天|日|d|days?)|\\b(?:within|last|past)\\s+(\\d+)\\s*(?:d|days?)\\b)");
     private static final Pattern HANDLE = Pattern.compile("^[A-Za-z0-9_]{1,15}$");
+    private static final Pattern X_ID = Pattern.compile("[0-9]{1,20}");
+    private static final int REPORT_INBOUND_BATCH_SIZE = 100;
     private static final int STYLE_SAMPLE_LIMIT = 300;
     private static final int STYLE_PAGE_BATCH = 20;
     private static final int MAX_SOURCES_PER_TICK = 5;
@@ -74,6 +83,7 @@ public class SourceCollector {
     private final CommunityHubService communityHubService;
     private final ObjectMapper mapper;
     private final Clock clock;
+    private long nextReportInboundCheckAt;
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "content-source-collector");
         thread.setDaemon(true);
@@ -963,6 +973,17 @@ public class SourceCollector {
         boolean assistantCollectionActive = backgroundCollectionEnabled && hasBoundOwner()
                 && settings.path("enabled").asBoolean(false)
                 && settings.path("collectionEnabled").asBoolean(false);
+        boolean historyEnabled = historyRequested || assistantCollectionActive || communityHubService.isSilentHistoryEnabled();
+        long reportCheckTime = clock.millis();
+        if (historyEnabled && reportCheckTime >= nextReportInboundCheckAt && provider.isFreeSearchCircuitOpen()
+                && !communityHubService.hasActiveForegroundWork()) {
+            nextReportInboundCheckAt = reportCheckTime + HISTORY_INCREMENTAL_INTERVAL_MS;
+            try {
+                collectReportedInbound(reportCheckTime);
+            } catch (IllegalStateException | XDataProviderException ex) {
+                log.warn("history_inbound_from_report failed reason={}", ex.getClass().getSimpleName());
+            }
+        }
         boolean paidBudgetExhausted = provider.isPageReadBudgetExhausted();
         boolean freeTimelineAvailable = provider.canReadTimelineForFree("");
         if (paidBudgetExhausted && !freeTimelineAvailable) {
@@ -1002,7 +1023,7 @@ public class SourceCollector {
                 refreshStyleSamples();
             }
         }
-        if ((historyRequested || assistantCollectionActive || communityHubService.isSilentHistoryEnabled())
+        if (historyEnabled
                 && !communityHubService.hasActiveForegroundWork()
                 && (freeTimelineAvailable || !provider.isBackgroundPaidBudgetExhausted())) {
             synchronizeHistoryCandidates();
@@ -1230,6 +1251,60 @@ public class SourceCollector {
         });
     }
 
+    /** Report observations can fill individual gaps even when no upstream search page can be read. */
+    private void collectReportedInbound(long now) {
+        var report = communityHubService.findAuthorStoredAccount();
+        if (report == null || report.profile() == null || report.inbound().isEmpty()) return;
+        var owner = report.profile();
+        if (!X_ID.matcher(value(owner.id())).matches() || !HANDLE.matcher(value(owner.username())).matches()) return;
+        long latest = Math.min(now / 1000, report.syncedAt());
+        long earliest = now / 1000 - AccountStore.RECORD_RETENTION.toSeconds();
+        var candidates = new LinkedHashMap<String, AccountStore.StoredInbound>();
+        for (var item : report.inbound()) {
+            if (item != null && item.createdAt() >= earliest && item.createdAt() <= latest && isArchivableReportInteraction(item, owner)) {
+                candidates.put(item.id(), item);
+            }
+        }
+        if (candidates.isEmpty()) return;
+        int added = store.tx(tx -> {
+            ObjectNode source = ownerHistorySource(tx);
+            if (source == null || !source.path("eligible").asBoolean() || !owner.id().equals(source.path("id").asText())) return 0;
+            var missing = tx.missingHistoryInteractions(owner.id(), candidates.keySet(), REPORT_INBOUND_BATCH_SIZE);
+            if (missing.isEmpty()) return 0;
+            var observedTimes = new ArrayList<Long>();
+            for (String id : missing) {
+                var item = candidates.get(id);
+                InboundKind kind = switch (item.kind()) {
+                    case 'R' -> InboundKind.REPLY_TO_ME;
+                    case 'Q' -> InboundKind.QUOTE_ME;
+                    default -> InboundKind.MENTION_ME;
+                };
+                var interaction = new TextInteraction(id, owner.id(), owner.username(), item.peerId(), item.peer(),
+                        Instant.ofEpochSecond(item.createdAt()), kind, value(item.snippet()), "https://x.com/" + item.peer() + "/status/" + id);
+                tx.put("history_interaction", owner.id() + ":" + id, historyInteractionRecord(interaction));
+                observedTimes.add(interaction.publishedAt().toEpochMilli());
+            }
+            var next = source.deepCopy().put("inboundSavedCount", verifiedHistoryCount(tx, source, owner.id(), false, missing.size()))
+                    .put("inboundCountById", true);
+            applyCoverage(next, "inbound", observedTimes);
+            tx.put("history_source", owner.id(), next);
+            return missing.size();
+        });
+        if (added > 0) log.info("history_inbound_from_report added={}", added);
+        if (added == REPORT_INBOUND_BATCH_SIZE) nextReportInboundCheckAt = now;
+    }
+
+    private static boolean isArchivableReportInteraction(AccountStore.StoredInbound item, XUserSummary owner) {
+        if (!X_ID.matcher(value(item.id())).matches() || !X_ID.matcher(value(item.peerId())).matches()
+                || owner.id().equals(item.peerId()) || !HANDLE.matcher(value(item.peer())).matches()) return false;
+        return switch (item.kind()) {
+            case 'R' -> value(item.inReplyToUserId()).isBlank()
+                    ? owner.username().equalsIgnoreCase(item.inReplyToUser()) : owner.id().equals(item.inReplyToUserId());
+            case 'M', 'Q' -> true;
+            default -> false;
+        };
+    }
+
     private void collectOneHistoryPage() {
         long now = clock.millis();
         boolean freeMode = provider.isFreeInboundConfigured();
@@ -1284,9 +1359,6 @@ public class SourceCollector {
 
     private void executeHistoryDimension(ObjectNode due, boolean timeline, long now, boolean fromScheduledRetry) {
         boolean freeMode = provider.isFreeInboundConfigured();
-        if (fromScheduledRetry && freeMode && timeline) {
-            provider.resetFreeCircuitForActiveSync();
-        }
         String id = due.path("id").asText();
         long attemptAt = now;
         HistoryScan scan = null;
@@ -1493,17 +1565,21 @@ public class SourceCollector {
         });
     }
 
+    private ObjectNode historyInteractionRecord(TextInteraction interaction) {
+        return mapper.createObjectNode()
+                .put("id", interaction.id()).put("targetAuthorId", interaction.targetAuthorId())
+                .put("targetUsername", interaction.targetUsername()).put("peerId", value(interaction.peerId()))
+                .put("peerUsername", value(interaction.peerUsername())).put("publishedAt", interaction.publishedAt().toEpochMilli())
+                .put("kind", interaction.kind().name()).put("text", value(interaction.text()))
+                .put("sourceUrl", value(interaction.sourceUrl()));
+    }
+
     private void commitHistoryInbound(String sourceId, TextInteractionPage page, List<TextInteraction> interactions,
             HistoryScan scan, long completedAt, boolean scanComplete) {
         store.tx(tx -> {
             long added = 0;
             for (TextInteraction interaction : interactions) {
-                ObjectNode material = mapper.createObjectNode()
-                        .put("id", interaction.id()).put("targetAuthorId", interaction.targetAuthorId())
-                        .put("targetUsername", interaction.targetUsername()).put("peerId", value(interaction.peerId()))
-                        .put("peerUsername", value(interaction.peerUsername())).put("publishedAt", interaction.publishedAt().toEpochMilli())
-                        .put("kind", interaction.kind().name()).put("text", value(interaction.text()))
-                        .put("sourceUrl", value(interaction.sourceUrl()));
+                ObjectNode material = historyInteractionRecord(interaction);
                 String materialId = sourceId + ":" + interaction.id();
                 ObjectNode existing = tx.get("history_interaction", materialId);
                 if (existing == null) added++;

@@ -142,6 +142,28 @@ function response(username = 'alice', id = '1001') {
     daily.renderDailyCacheStatus({});
     assert.match(daily.$('dailyCacheStatusHint').textContent, /部分.*更新|部分.*补齐/);
     assert.doesNotMatch(daily.$('dailyCacheStatusHint').textContent, /后台刷新完成/);
+    daily.state.backgroundRefreshStatus = {state: 'RETRY_WAIT', nextRetryAt: '2026-11-15T02:20:00Z'};
+    daily.renderDailyCacheStatus({});
+    assert.match(daily.$('dailyCacheStatusHint').textContent, /后台将于.*10:20:00.*重试/);
+    const cold = context();
+    let waitingPoll;
+    const status = {state: 'RETRY_WAIT', nextRetryAt: new Date(Date.now() + 600000).toISOString()};
+    cold.setTimeout = (fn, ms) => { if (ms === 300000) waitingPoll = fn; return 1; };
+    const cards = new Map();
+    cold.document.getElementById = name => {
+        if (!cards.has(name)) cards.set(name, {hidden: true, setAttribute: noop});
+        return cards.get(name);
+    };
+    cold.fetch = async () => ({ok: true, status: 202, body: {backgroundRefreshStatus: status}});
+    await cold.loadSelfReport();
+    assert.equal(cold.error, undefined, 'an accepted first report must not display a failure');
+    assert.match(cards.get('workspaceRetryMessage').textContent, /后台将于.*重试/);
+    assert.equal(typeof waitingPoll, 'function');
+    cold.fetch = async url => url.endsWith('/status')
+        ? {ok: true, status: 200, body: {state: 'SUCCEEDED'}} : response();
+    await waitingPoll();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(cold.state.report.profile.id, '1001');
     const assistant = context();
     assistant.renderContentAssistant = noop;
     assistant.setContentAssistantError = noop;

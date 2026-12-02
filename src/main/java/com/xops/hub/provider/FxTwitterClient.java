@@ -54,6 +54,7 @@ public final class FxTwitterClient {
     private final HttpClient httpClient;
     private final ConcurrentHashMap<String, CompletableFuture<Fetched>> inFlightGets = new ConcurrentHashMap<>();
     private volatile long searchDisabledUntilEpochMs = 0L;
+    private Object recoveryProbe;
     private final java.util.concurrent.atomic.AtomicInteger consecutiveSearchFailures =
             new java.util.concurrent.atomic.AtomicInteger();
 
@@ -190,8 +191,9 @@ public final class FxTwitterClient {
                 return follower.orTimeout(remaining, TimeUnit.MILLISECONDS);
             }
         }
+        boolean searchPath = path.startsWith("/search?");
+        Object searchAttempt = searchPath ? new Object() : null;
         CompletableFuture<Fetched> future = executor.submitAsync(() -> {
-            boolean searchPath = path.startsWith("/search?");
             boolean statusesPath = path.startsWith("/profile/") && path.contains("/statuses");
             boolean loopbackBase = isLoopbackBaseUrl(base);
             long requestCapMs = (searchPath && !loopbackBase) ? SEARCH_HTTP_TIMEOUT_MS : 10_000L;
@@ -219,6 +221,8 @@ public final class FxTwitterClient {
                     if (timeLeft <= 0) throw lastFailure;
                 }
 
+                // Another search may have opened the circuit while this request was queued or backing off.
+                if (searchPath) admitSearch(searchAttempt);
                 HttpRequest request = HttpRequest.newBuilder(URI.create(canonicalGetKey))
                         .timeout(Duration.ofMillis(Math.min(requestCapMs, timeLeft)))
                         .header("Accept", "application/json").header("User-Agent", USER_AGENT).GET().build();
@@ -263,10 +267,7 @@ public final class FxTwitterClient {
                         }
                         throw lastFailure;
                     }
-                    if (searchPath) {
-                        consecutiveSearchFailures.set(0);
-                        searchDisabledUntilEpochMs = 0L;
-                    }
+                    if (searchPath) recordSearchSuccess();
                     log.debug("FxTwitter {} read succeeded", path.startsWith("/profile/") ? "profile"
                             : path.startsWith("/status/") ? "status" : path.startsWith("/thread/") ? "thread" : "search");
                     return new Fetched(json, observedAt);
@@ -279,7 +280,7 @@ public final class FxTwitterClient {
                     }
                     lastFailure = new XDataProviderException(502, "公开数据服务响应无法读取");
                     if (attempt < MAX_INLINE_IDEMPOTENT_RETRIES
-                            && !isSearchCircuitOpen()
+                            && (!searchPath || !isSearchCircuitOpen())
                             && Duration.between(Instant.now(), deadline).toMillis() >= MIN_INLINE_RETRY_BUDGET_MS) {
                         continue;
                     }
@@ -288,6 +289,7 @@ public final class FxTwitterClient {
             }
             throw lastFailure != null ? lastFailure : invalid("公开数据服务暂不可用");
         });
+        if (searchPath) future.whenComplete((ignored, err) -> releaseSearchProbe(searchAttempt));
         if (onStarted == null) {
             inFlightGets.put(canonicalGetKey, future);
             future.whenComplete((ignored, err) -> inFlightGets.remove(canonicalGetKey, future));
@@ -307,19 +309,35 @@ public final class FxTwitterClient {
         return Math.max(0L, rem);
     }
 
+    private synchronized void admitSearch(Object attempt) {
+        if (isSearchCircuitOpen() || (recoveryProbe != null && recoveryProbe != attempt)) {
+            throw new XDataProviderException(503, "免费公开搜索暂不可用，已保留当前进度");
+        }
+        // Once the cooldown expires only the first request tests recovery. Healthy searches remain concurrent.
+        if (searchDisabledUntilEpochMs != 0L) recoveryProbe = attempt;
+    }
+
+    private synchronized void releaseSearchProbe(Object attempt) {
+        if (recoveryProbe == attempt) recoveryProbe = null;
+    }
+
     /** Re-opens free /search circuit when an explicit new active sync is triggered so transient outages never lock out permanently. */
-    public void resetCircuitForActiveSync() {
+    public synchronized void resetCircuitForActiveSync() {
+        recoveryProbe = null;
         consecutiveSearchFailures.set(0);
         searchDisabledUntilEpochMs = 0L;
     }
 
-    private void tripSearchCircuit(String reason) {
+    private synchronized void recordSearchSuccess() {
+        // A response already in flight must not undo a more recent outage.
+        if (!isSearchCircuitOpen()) resetCircuitForActiveSync();
+    }
+
+    private synchronized void tripSearchCircuit(String reason) {
         long now = System.currentTimeMillis();
-        long prev = searchDisabledUntilEpochMs;
+        if (searchDisabledUntilEpochMs > now) return;
         searchDisabledUntilEpochMs = now + SEARCH_UNAVAILABLE_COOLDOWN_MS;
-        if (prev <= now) {
-            log.warn("FxTwitter /search unavailable ({}); bypassing free search for 30m", reason);
-        }
+        log.warn("FxTwitter /search unavailable ({}); bypassing free search for 30m", reason);
     }
 
     private static boolean isSearchUpstreamUnavailable(int statusCode, String body, boolean loopbackBase) {

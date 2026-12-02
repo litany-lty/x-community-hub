@@ -113,6 +113,10 @@ public class CommunityApiController {
         if (bundle.day() != null) verifyReportAccountIsolation(authorizedUsername, accountId, bundle.day());
         if (bundle.week() != null) verifyReportAccountIsolation(authorizedUsername, accountId, bundle.week());
         if (bundle.month() != null) verifyReportAccountIsolation(authorizedUsername, accountId, bundle.month());
+        if (bundle.hours24() == null && bundle.backgroundRefreshStatus() != null
+                && java.util.Set.of("RETRY_WAIT", "RUNNING").contains(bundle.backgroundRefreshStatus().state())) {
+            response.setStatus(jakarta.servlet.http.HttpServletResponse.SC_ACCEPTED);
+        }
         return bundle;
     }
 

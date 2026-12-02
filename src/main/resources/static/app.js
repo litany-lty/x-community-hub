@@ -1325,6 +1325,25 @@
         return state.backgroundRefreshStatus;
     }
 
+    function renderFirstReportStatus(status, error) {
+        const waiting = status?.state === "RETRY_WAIT" || status?.state === "RUNNING";
+        const queued = "首次报表已排队";
+        const time = status?.nextRetryAt && new Date(status.nextRetryAt).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai", hour12: false});
+        const card = document.getElementById("workspaceRetryCard");
+        const title = document.getElementById("workspaceRetryTitle");
+        const message = document.getElementById("workspaceRetryMessage");
+        if (title) title.textContent = waiting ? queued : "数据加载未完成";
+        if (message) message.textContent = waiting ? (time ? `后台将于 ${time} 重试` : "后台刷新中") : error;
+        if (card) {
+            card.setAttribute("role", waiting ? "status" : "alert");
+            card.hidden = false;
+        }
+        $("profilePersonaTag").textContent = waiting ? "" : state.storedMode ? "已入库不可用" : "同步未完成";
+        $("profileBio").textContent = "";
+        $("profileBio").hidden = true;
+        $("topbarWindowHint").textContent = waiting ? "" : state.storedMode ? "已入库模式 · 请稍后重试" : "请稍后重试";
+    }
+
     function scheduleWorkspaceRefreshPoll(username, period, targetDays) {
         clearTimeout(state.backgroundRefreshTimerId);
         state.backgroundRefreshTimerId = null;
@@ -1333,19 +1352,25 @@
         const generation = state.reportRequestGeneration;
         const isCurrentPoll = () => isLoggedIn() && !state.isLoggingOut &&
             stableUserId(state.authStatus?.user) === expectedUserId && generation === state.reportRequestGeneration;
+        const pollDelay = status => status?.state === "RETRY_WAIT"
+            ? Math.min(300000, Math.max(15000, (Date.parse(status.nextRetryAt) || Date.now()) - Date.now()))
+            : 2000;
         const pollOnce = async () => {
             if (!isCurrentPoll()) return;
             try {
                 const { resp, body } = await requestJsonWithin("/api/analyze/bundle/refresh/status", { cache: "no-store" }, 15000);
                 if (!isCurrentPoll()) return;
                 if (resp.ok && body) {
+                    const wasPending = ["RETRY_WAIT", "RUNNING"].includes(state.backgroundRefreshStatus?.state);
                     state.backgroundRefreshStatus = body;
                     if (state.report) renderDailyCacheStatus(state.report);
-                    if (body.state === "RUNNING") {
-                        state.backgroundRefreshTimerId = setTimeout(pollOnce, 2000);
+                    if (body.state === "RUNNING" || body.state === "RETRY_WAIT") {
+                        if (!state.report) renderFirstReportStatus(body);
+                        state.backgroundRefreshTimerId = setTimeout(pollOnce, pollDelay(body));
                         return;
                     }
-                    if (["SUCCEEDED", "PARTIAL", "CACHED"].includes(body.state)) {
+                    if (body.state === "FAILED" && !state.report) renderFirstReportStatus(body, body.error);
+                    if (["SUCCEEDED", "PARTIAL", "CACHED"].includes(body.state) || (wasPending && body.state === "IDLE")) {
                         if (state.isFetching || state.isSilentRefreshing) {
                             state.backgroundRefreshTimerId = setTimeout(pollOnce, 2000);
                         } else {
@@ -1359,7 +1384,7 @@
                 }
             }
         };
-        state.backgroundRefreshTimerId = setTimeout(pollOnce, 2000);
+        state.backgroundRefreshTimerId = setTimeout(pollOnce, pollDelay(state.backgroundRefreshStatus));
     }
 
     function syncAuthConnectionUI() {
@@ -1837,6 +1862,17 @@
                 bundleBody.week,
                 bundleBody.month
             ].filter(Boolean);
+            if (resp.status === 202 && !state.storedMode && !nonNullReports.length
+                    && ["RETRY_WAIT", "RUNNING"].includes(bundleBody.backgroundRefreshStatus?.state)) {
+                state.backgroundRefreshStatus = bundleBody.backgroundRefreshStatus;
+                if (state.report) renderDailyCacheStatus(state.report);
+                else {
+                    showLoadingSkeleton(false);
+                    renderFirstReportStatus(state.backgroundRefreshStatus);
+                }
+                scheduleWorkspaceRefreshPoll(authUname, reqPeriod, reqDays);
+                return;
+            }
             if (!resp.ok || nonNullReports.length === 0) {
                 throw new Error(bundleBody.message || `查询失败（HTTP ${resp.status}）`);
             }
@@ -1862,7 +1898,7 @@
             const targetReport = state.bundle[state.period] || state.bundle.HOURS_24 || nonNullReports[0];
             startCacheCooldownTicker(targetReport.nextRefreshAt);
             applyLoadedPeriodReport(targetReport);
-            if (!state.storedMode && (state.backgroundRefreshStatus?.state === "RUNNING" ||
+            if (!state.storedMode && (["RUNNING", "RETRY_WAIT"].includes(state.backgroundRefreshStatus?.state) ||
                     (!completedRefresh && state.backgroundRefreshStatus?.newerResultAvailable))) {
                 scheduleWorkspaceRefreshPoll(authUname, selectedPeriod || "HOURS_24", selectedDays || 1);
             } else if (
@@ -1895,14 +1931,7 @@
             showError(msg);
             if (!state.report) {
                 showLoadingSkeleton(false);
-                $("profilePersonaTag").textContent = state.storedMode ? "已入库不可用" : "同步未完成";
-                $("profileBio").textContent = "";
-                $("profileBio").hidden = true;
-                $("topbarWindowHint").textContent = state.storedMode ? "已入库模式 · 请稍后重试" : "请稍后重试";
-                const retryCard = document.getElementById("workspaceRetryCard");
-                const retryMsgEl = document.getElementById("workspaceRetryMessage");
-                if (retryMsgEl) retryMsgEl.textContent = msg;
-                if (retryCard) retryCard.hidden = false;
+                renderFirstReportStatus(null, msg);
             }
         } finally {
             if (slowTimer !== null) clearTimeout(slowTimer);
@@ -2329,6 +2358,8 @@
         const background = state.backgroundRefreshStatus;
         if (background?.state === "RUNNING") {
             parts.unshift(`后台刷新中${background.startedAt ? ` · 开始 ${fmtTime(background.startedAt)}` : ""}`);
+        } else if (background?.state === "RETRY_WAIT" && background.nextRetryAt) {
+            parts.unshift(`后台将于 ${fmtTime(background.nextRetryAt)} 重试`);
         } else if (background?.state === "FAILED") {
             parts.unshift(`后台刷新失败${background.error ? ` · ${background.error}` : ""}`);
         } else if (background?.state === "SUCCEEDED") {

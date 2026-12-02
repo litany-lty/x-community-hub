@@ -3,6 +3,9 @@ package com.xops.hub.assistant;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.xops.hub.model.RawSnapshotModels.TweetKind;
 import com.xops.hub.model.RawSnapshotModels.XUserSummary;
+import com.xops.hub.model.RawSnapshotModels.InboundInteraction;
+import com.xops.hub.model.RawSnapshotModels.InboundKind;
+import com.xops.hub.store.AccountStore;
 import com.xops.hub.provider.TwitterApiIoProvider;
 import com.xops.hub.provider.TwitterApiIoProvider.TextPost;
 import com.xops.hub.provider.TwitterApiIoProvider.TextPostPage;
@@ -26,6 +29,96 @@ import static org.mockito.Mockito.*;
 
 class SourceCollectorBoundaryTest {
     @TempDir Path tempDir;
+
+    @Test void searchOutageArchivesMissingReportInteractionsWithoutCompletingTheScan() throws Exception {
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        var props = new com.xops.hub.config.XOpsProperties();
+        props.setDiskCacheDir(tempDir.toString());
+        var archive = new AssistantStore(tempDir.resolve("assistant"), mapper);
+        var provider = mock(TwitterApiIoProvider.class);
+        var hub = spy(new CommunityHubService(props, new com.xops.hub.provider.DemoXDataProvider(), provider, null, mapper, null, archive));
+        doReturn(true).when(hub).isSilentHistoryEnabled();
+        var owner = new XUserSummary(com.xops.hub.model.AuthorIdentity.ARCHIVE_ACCOUNT_ID, "elidlicom",
+                "Owner", "", "", false, 0, 0, 0, "");
+        var peer = new XUserSummary("101", "visitor", "Visitor", "", "", false, 0, 0, 0, "");
+        var unknown = new XUserSummary("", "visitor", "Visitor", "", "", false, 0, 0, 0, "");
+        Instant now = Instant.parse("2026-12-02T12:00:00Z");
+        Instant posted = now.minusSeconds(3600);
+        long watermark = now.minusSeconds(7 * 86400).toEpochMilli();
+        var inbound = new java.util.ArrayList<InboundInteraction>();
+        for (int i = 0; i < 105; i++) {
+            var kind = switch (i) {
+                case 1 -> InboundKind.MENTION_ME;
+                case 2 -> InboundKind.QUOTE_ME;
+                default -> InboundKind.REPLY_TO_ME;
+            };
+            inbound.add(new InboundInteraction(String.valueOf(5000 + i), peer, posted, kind,
+                    "report snippet", "", "", owner.username(), owner.id()));
+        }
+        inbound.add(new InboundInteraction("6001", unknown, posted, InboundKind.MENTION_ME, "unverified peer"));
+        inbound.add(new InboundInteraction("", peer, posted, InboundKind.MENTION_ME, "synthetic id"));
+        inbound.add(new InboundInteraction("6002", peer, posted, InboundKind.REPLY_TO_ME, "wrong target", "", "", owner.username(), "999"));
+        inbound.add(new InboundInteraction("6003", peer, now.minusSeconds(32 * 86400), InboundKind.QUOTE_ME, "older"));
+        var report = AccountStore.merge(null, owner, now, List.of(), inbound, List.of(), List.of(), null);
+        var file = tempDir.resolve("users/by-id").resolve(owner.id()).resolve("store_v1.json.gz");
+        archive.tx(tx -> {
+            tx.put("meta", "owner", mapper.createObjectNode().put("accountId", owner.id()).put("username", owner.username()));
+            tx.put("history_source", owner.id(), mapper.createObjectNode().put("authorId", owner.id()).put("eligible", true)
+                    .put("inboundSavedCount", 1).put("inboundCountById", true).put("inboundCursor", "fx:older-page")
+                    .put("lastInboundCheckAt", watermark).put("inboundWatermarkAt", watermark)
+                    .put("inboundRetryExhausted", true).put("inboundAutoProbe", true).put("inboundError", "免费入站搜索暂不可用"));
+            tx.put("history_interaction", owner.id() + ":5000", mapper.createObjectNode().put("targetAuthorId", owner.id())
+                    .put("peerId", peer.id()).put("text", "longer original from archive"));
+            return null;
+        });
+        when(provider.isFreeInboundConfigured()).thenReturn(true);
+        when(provider.isFreeSearchCircuitOpen()).thenReturn(true);
+        when(provider.isPageReadBudgetExhausted()).thenReturn(true);
+        when(provider.isBackgroundPaidBudgetExhausted()).thenReturn(true);
+        var clock = Clock.fixed(now, ZoneId.of("UTC"));
+        var differentOwner = new XUserSummary("999", owner.username(), "New owner of handle", "", "", false, 0, 0, 0, "");
+        AccountStore.write(file, AccountStore.merge(null, differentOwner, now, List.of(), inbound, List.of(), List.of(), null), mapper);
+        var previous = new SourceCollector(archive, provider, hub, mapper, clock);
+        try {
+            previous.tick();
+            assertThat(previous.history().path("interactions").asInt()).isOne();
+        } finally { previous.stop(); }
+        AccountStore.write(file, report, mapper);
+        var collector = new SourceCollector(archive, provider, hub, mapper, clock);
+        try {
+            collector.tick();
+            assertThat(collector.history().path("interactions").asInt()).isEqualTo(101);
+            collector.tick();
+            collector.tick();
+            assertThat(collector.history().path("interactions").asInt()).isEqualTo(105);
+            var saved = record(archive, "history_source", owner.id());
+            assertThat(saved.path("inboundNewestAt").asLong()).isEqualTo(posted.toEpochMilli());
+            assertThat(saved.path("inboundCursor").asText()).isEqualTo("fx:older-page");
+            assertThat(saved.path("inboundWatermarkAt").asLong()).isEqualTo(watermark);
+            assertThat(saved.path("lastInboundCheckAt").asLong()).isEqualTo(watermark);
+            assertThat(saved.path("inboundRetryExhausted").asBoolean()).isTrue();
+            assertThat(record(archive, "history_interaction", owner.id() + ":5000").path("text").asText())
+                    .isEqualTo("longer original from archive");
+            assertThat(record(archive, "history_interaction", owner.id() + ":5001").path("peerId").asText()).isEqualTo(peer.id());
+            assertThat(record(archive, "history_interaction", owner.id() + ":5001").path("kind").asText()).isEqualTo("MENTION_ME");
+            assertThat(record(archive, "history_interaction", owner.id() + ":5002").path("kind").asText()).isEqualTo("QUOTE_ME");
+            assertThat(record(archive, "history_interaction", owner.id() + ":6002")).isNull();
+            verify(provider, never()).fetchInboundTextPage(anyString(), anyString(), anyString(), anyInt(), any(), anyBoolean());
+            verify(provider, never()).fetchInboundTextPage(anyString(), anyString(), anyString(), anyInt(), any());
+            when(provider.isFreeSearchCircuitOpen()).thenReturn(false);
+            when(provider.isPageReadBudgetExhausted()).thenReturn(false);
+            when(provider.isBackgroundPaidBudgetExhausted()).thenReturn(false);
+            when(provider.canReadInboundForFree("")).thenReturn(true);
+            var full = new TwitterApiIoProvider.TextInteraction("5001", owner.id(), owner.username(), peer.id(), peer.username(),
+                    posted, InboundKind.MENTION_ME, "full original body from upstream after recovery", "");
+            when(provider.fetchInboundTextPage(eq(owner.username()), eq(owner.id()), eq("fx:older-page"), eq(100), any(), eq(true)))
+                    .thenReturn(new TwitterApiIoProvider.TextInteractionPage(owner, List.of(full), "", true));
+            collector.tick();
+            assertThat(collector.history().path("interactions").asInt()).isEqualTo(105);
+            assertThat(record(archive, "history_interaction", owner.id() + ":5001").path("text").asText()).isEqualTo(full.text());
+            assertThat(record(archive, "history_source", owner.id()).path("lastInboundCheckAt").asLong()).isEqualTo(now.toEpochMilli());
+        } finally { collector.stop(); }
+    }
 
     @Test void silentReportInboundResumesWhenFreeSearchRecoversAfterRetryExhaustion() throws java.io.IOException {
         var mapper = new ObjectMapper().findAndRegisterModules();
@@ -680,7 +773,7 @@ class SourceCollectorBoundaryTest {
                 gate.runDueRetries();
             }
             verify(provider, times(4)).fetchHistoryPostsPage(eq("elidlicom"), eq("2095392916734976000"), eq(""), eq(100), any(), eq(true));
-            verify(provider, times(3)).resetFreeCircuitForActiveSync();
+            verify(provider, never()).resetFreeCircuitForActiveSync();
 
             var afterExhausted = record(store, "history_source", "2095392916734976000");
             assertThat(afterExhausted.path("timelineRetryExhausted").asBoolean()).isTrue();
@@ -742,11 +835,21 @@ class SourceCollectorBoundaryTest {
 
         assertThat(hub.runOneSilentTop10HistoryStepNow()).isFalse();
         verify(silentProvider, times(1)).syncStoreSilentHistoryStep(eq("elidlicom"), any(), eq(3), eq("2095392916734976000"), eq(true));
+        when(silentProvider.freeSearchCircuitRemainingMs()).thenReturn(1_800_000L);
+        nowRef.set(nowRef.get().plusSeconds(601));
+        gate.runDueRetries();
+        var deferred = gate.getRetrySnapshot("silent-history:elidlicom");
+        assertThat(deferred.retryCount()).isZero();
+        assertThat(deferred.state()).isEqualTo(com.xops.hub.provider.PaidCapabilityGate.RetryState.PENDING);
+        verify(silentProvider, times(1)).syncStoreSilentHistoryStep(eq("elidlicom"), any(), eq(3), eq("2095392916734976000"), eq(true));
+        when(silentProvider.freeSearchCircuitRemainingMs()).thenReturn(0L);
+        nowRef.set(Instant.ofEpochMilli(deferred.nextRetryAtEpochMs()));
         for (int attempt = 1; attempt <= 3; attempt++) {
             nowRef.set(nowRef.get().plusSeconds(601));
             gate.runDueRetries();
         }
         verify(silentProvider, times(4)).syncStoreSilentHistoryStep(eq("elidlicom"), any(), eq(3), eq("2095392916734976000"), eq(true));
+        verify(silentProvider, never()).resetFreeCircuitForActiveSync();
         assertThat(gate.isExhausted("silent-history:elidlicom")).isTrue();
 
         // Further silent steps must make 0 calls while exhausted

@@ -22,6 +22,12 @@ import java.util.function.Function;
 @Component
 public class AssistantStore {
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(AssistantStore.class);
+    public static final long READ_RETRY_LEASE_MS = Duration.ofMinutes(3).toMillis();
+    private static final long FIRST_READ_RETRY_MS = Duration.ofMinutes(10).toMillis();
+    // attempts counts actual failed reads, starting at one. Parking a claim does not increment it.
+    private static final String NEXT_READ_DELAY_SQL =
+            "CASE attempts WHEN 1 THEN 1800000 WHEN 2 THEN 3600000 WHEN 3 THEN 10800000 ELSE 21600000 END";
+    public record WorkspaceRetry(String accountId, String handle, String fastKey, long dueAt, long leaseUntil) {}
     private final ObjectMapper mapper;
     private final Path db;
     private boolean initialized;
@@ -196,8 +202,21 @@ public class AssistantStore {
             s.execute("""
                     CREATE TABLE IF NOT EXISTS report_post_backoff(
                         owner_id TEXT NOT NULL, post_id TEXT NOT NULL, retry_after INTEGER NOT NULL,
-                        PRIMARY KEY(owner_id,post_id))
+                        attempts INTEGER NOT NULL DEFAULT 1, lease_until INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner_id,post_id))
                     """);
+            Set<String> postColumns = new HashSet<>();
+            try (ResultSet columns = s.executeQuery("PRAGMA table_info(report_post_backoff)")) {
+                while (columns.next()) postColumns.add(columns.getString("name"));
+            }
+            if (!postColumns.contains("attempts")) s.execute("ALTER TABLE report_post_backoff ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1");
+            if (!postColumns.contains("lease_until")) s.execute("ALTER TABLE report_post_backoff ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0");
+            s.execute("CREATE INDEX IF NOT EXISTS report_post_due ON report_post_backoff(owner_id,retry_after)");
+            s.execute("""
+                    CREATE TABLE IF NOT EXISTS workspace_read_retry(
+                        account_id TEXT PRIMARY KEY, handle TEXT NOT NULL, fast_key TEXT NOT NULL,
+                        due_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 1, lease_until INTEGER NOT NULL DEFAULT 0)
+                    """);
+            s.execute("CREATE INDEX IF NOT EXISTS workspace_read_due ON workspace_read_retry(due_at)");
             s.execute("""
                     CREATE INDEX IF NOT EXISTS history_material_by_author_time ON revisions(
                         json_extract(data,'$.authorId'),json_extract(data,'$.publishedAt') DESC)
@@ -260,8 +279,8 @@ public class AssistantStore {
             } catch (SQLException | IOException e) { throw failure(e); }
         }
 
-        private void update(String sql,Object... args) {
-            try (PreparedStatement p = c.prepareStatement(sql)) { bind(p,args); p.executeUpdate(); }
+        private int update(String sql,Object... args) {
+            try (PreparedStatement p = c.prepareStatement(sql)) { bind(p,args); return p.executeUpdate(); }
             catch (SQLException e) { throw failure(e); }
         }
 
@@ -1050,6 +1069,11 @@ public class AssistantStore {
         /** Archive IDs are leads for a live lookup. They never supply report rows or extend stream coverage. */
         public Map<String, Long> missingReportPosts(String ownerId, Collection<String> storedIds, long fromMs,
                 long untilMs, long nowMs, int limit) {
+            return missingReportPosts(ownerId, storedIds, fromMs, untilMs, nowMs, limit, true);
+        }
+
+        public Map<String, Long> missingReportPosts(String ownerId, Collection<String> storedIds, long fromMs,
+                long untilMs, long nowMs, int limit, boolean includeDueRetries) {
             var owner = ownerBinding();
             if (owner == null || !owner.path("accountId").asText().equals(ownerId)) return Map.of();
             var rows = query("""
@@ -1060,23 +1084,116 @@ public class AssistantStore {
                       AND length(r.id) BETWEEN 1 AND 20 AND r.id NOT GLOB '*[^0-9]*'
                       AND r.id NOT IN (SELECT value FROM json_each(?))
                       AND NOT EXISTS (SELECT 1 FROM report_post_backoff b
-                          WHERE b.owner_id=? AND b.post_id=r.id AND b.retry_after>?)
+                          WHERE b.owner_id=? AND b.post_id=r.id AND (?=0 OR b.retry_after>? OR b.lease_until>?))
                     ORDER BY json_extract(r.data,'$.publishedAt') DESC,r.id LIMIT ?
-                    """, ownerId, fromMs, untilMs, mapper.valueToTree(storedIds).toString(), ownerId, nowMs, limit);
+                    """, ownerId, fromMs, untilMs, mapper.valueToTree(storedIds).toString(), ownerId, includeDueRetries ? 1 : 0, nowMs, nowMs, limit);
             Map<String, Long> result = new LinkedHashMap<>();
             for (var row : rows) result.put(row.path("id").asText(), row.path("at").asLong() / 1000);
             return result;
         }
 
         public void deferReportPosts(String ownerId, Set<String> unavailable, Set<String> confirmedAbsent, long nowMs) {
-            update("DELETE FROM report_post_backoff WHERE retry_after<=?", nowMs);
             for (String id : unavailable) {
-                Duration backoff = confirmedAbsent.contains(id) ? Duration.ofDays(1) : Duration.ofHours(1);
+                long floor = confirmedAbsent.contains(id) ? Duration.ofDays(1).toMillis() : FIRST_READ_RETRY_MS;
                 update("""
                         INSERT INTO report_post_backoff(owner_id,post_id,retry_after) VALUES(?,?,?)
-                        ON CONFLICT(owner_id,post_id) DO UPDATE SET retry_after=max(retry_after,excluded.retry_after)
-                        """, ownerId, id, nowMs + backoff.toMillis());
+                        ON CONFLICT(owner_id,post_id) DO UPDATE SET attempts=attempts+1,lease_until=0,
+                        retry_after=max(excluded.retry_after,?+(%s)) WHERE lease_until<=? AND retry_after<=?
+                        """.formatted(NEXT_READ_DELAY_SQL), ownerId, id, nowMs + floor, nowMs, nowMs, nowMs);
             }
+        }
+
+        public boolean hasDueReportPosts(String ownerId, long now) {
+            return !query("SELECT '{}' FROM report_post_backoff WHERE owner_id=? AND retry_after<=? AND lease_until<=? LIMIT 1",
+                    ownerId, now, now).isEmpty();
+        }
+
+        public Map<String, Long> claimReportPosts(String ownerId, Collection<String> storedIds, long from, long until,
+                long now, int limit) {
+            ObjectNode binding = ownerBinding();
+            if (binding == null || !ownerId.equals(binding.path("accountId").asText())) return Map.of();
+            String archiveTime = """
+                    (SELECT json_extract(r.data,'$.publishedAt') FROM heads h JOIN revisions r USING(kind,id,ver)
+                     WHERE h.kind='history_material' AND h.id=b.post_id AND json_extract(r.data,'$.authorId')=b.owner_id)
+                    """;
+            update("""
+                    DELETE FROM report_post_backoff AS b WHERE owner_id=? AND retry_after<=? AND lease_until<=? AND
+                    (post_id IN (SELECT value FROM json_each(?)) OR coalesce(%s,0) NOT BETWEEN ? AND ?)
+                    """.formatted(archiveTime), ownerId, now, now, mapper.valueToTree(storedIds).toString(), from, Long.MAX_VALUE);
+            var rows = query("""
+                    SELECT json_object('id',b.post_id,'at',%s) FROM report_post_backoff b WHERE owner_id=?
+                    AND retry_after<=? AND lease_until<=? AND %s BETWEEN ? AND ? ORDER BY retry_after,post_id LIMIT ?
+                    """.formatted(archiveTime, archiveTime), ownerId, now, now, from, until, limit);
+            var posts = new LinkedHashMap<String, Long>();
+            for (var row : rows) {
+                String id = row.path("id").asText();
+                update("UPDATE report_post_backoff SET lease_until=? WHERE owner_id=? AND post_id=?", now + READ_RETRY_LEASE_MS, ownerId, id);
+                posts.put(id, row.path("at").asLong() / 1000);
+            }
+            return posts;
+        }
+
+        public void finishReportPosts(String ownerId, long lease, Collection<String> saved, Set<String> failed,
+                Set<String> confirmedAbsent, long now) {
+            for (String id : saved) update("DELETE FROM report_post_backoff WHERE owner_id=? AND post_id=? AND lease_until=?",
+                    ownerId, id, lease);
+            for (String id : failed) {
+                long floor = confirmedAbsent.contains(id) ? Duration.ofDays(1).toMillis() : 0;
+                update("UPDATE report_post_backoff SET retry_after=?+max(?,(" + NEXT_READ_DELAY_SQL + ")),attempts=attempts+1,lease_until=0 "
+                        + "WHERE owner_id=? AND post_id=? AND lease_until=?", now, floor, ownerId, id, lease);
+            }
+        }
+
+        private static final String WORKSPACE_RETRY_ROW = """
+                json_object('accountId',account_id,'handle',handle,'fastKey',fast_key,'dueAt',due_at,'leaseUntil',lease_until)
+                """;
+
+        public void rememberWorkspaceFailure(String accountId, String handle, String fastKey, long now, long cooldown) {
+            update("""
+                    INSERT INTO workspace_read_retry(account_id,handle,fast_key,due_at) VALUES(?,?,?,?)
+                    ON CONFLICT(account_id) DO UPDATE SET handle=excluded.handle,fast_key=excluded.fast_key
+                    """, accountId, handle, fastKey, now + Math.max(FIRST_READ_RETRY_MS, cooldown));
+        }
+
+        public WorkspaceRetry workspaceRetry(String accountId) {
+            var row = first(query("SELECT " + WORKSPACE_RETRY_ROW + " FROM workspace_read_retry WHERE account_id=?", accountId));
+            return row == null ? null : mapper.convertValue(row, WorkspaceRetry.class);
+        }
+
+        public WorkspaceRetry claimWorkspaceRetry(long now) {
+            var row = first(query("""
+                    UPDATE workspace_read_retry SET lease_until=? WHERE account_id=(SELECT account_id FROM workspace_read_retry
+                    WHERE due_at<=? AND lease_until<=? ORDER BY due_at,account_id LIMIT 1) RETURNING
+                    """ + WORKSPACE_RETRY_ROW, now + READ_RETRY_LEASE_MS, now, now));
+            return row == null ? null : mapper.convertValue(row, WorkspaceRetry.class);
+        }
+
+        public void parkWorkspaceRetry(WorkspaceRetry job, long dueAt) {
+            update("UPDATE workspace_read_retry SET lease_until=0,due_at=? WHERE account_id=? AND lease_until=?",
+                    dueAt, job.accountId(), job.leaseUntil());
+        }
+
+        public void failWorkspaceRetry(WorkspaceRetry job, long now) {
+            update("UPDATE workspace_read_retry SET lease_until=0,due_at=?+(" + NEXT_READ_DELAY_SQL
+                    + "),attempts=attempts+1 WHERE account_id=? AND lease_until=?", now, job.accountId(), job.leaseUntil());
+        }
+
+        public boolean clearWorkspaceRetry(String accountId) {
+            return update("DELETE FROM workspace_read_retry WHERE account_id=?", accountId) > 0;
+        }
+
+        public void finishWorkspaceRetry(WorkspaceRetry job) {
+            update("DELETE FROM workspace_read_retry WHERE account_id=? AND lease_until=?", job.accountId(), job.leaseUntil());
+        }
+
+        List<String> missingHistoryInteractions(String ownerId, Collection<String> postIds, int limit) {
+            return query("""
+                    SELECT json_object('id',p.value) FROM json_each(?) p
+                    WHERE NOT EXISTS (SELECT 1 FROM heads h
+                        WHERE h.kind='history_interaction' AND h.id=(? || ':' || p.value))
+                    LIMIT ?
+                    """, mapper.valueToTree(postIds).toString(), ownerId, limit).stream()
+                    .map(row -> row.path("id").asText()).toList();
         }
 
         long countHistory(String kind, String accountId) {

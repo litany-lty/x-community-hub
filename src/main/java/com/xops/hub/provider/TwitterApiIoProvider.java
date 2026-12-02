@@ -1914,7 +1914,7 @@ public class TwitterApiIoProvider {
                 : ownerStore.tx(tx -> tx.missingReportPosts(profile.id(), existing == null ? List.of()
                                 : existing.tweets().stream().map(AccountStore.StoredTweet::id).toList(),
                         syncTo.minus(AccountStore.RECORD_RETENTION).toEpochMilli(), syncTo.toEpochMilli(),
-                        System.currentTimeMillis(), MAX_ARCHIVE_LOOKUPS));
+                        System.currentTimeMillis(), MAX_ARCHIVE_LOOKUPS, !isFreeInboundConfigured()));
         if (archived.isEmpty() && metricIds.isEmpty()) return CompletableFuture.completedFuture(DailyMetricRefreshResult.empty());
         int metricCount = Math.min(metricIds.size(), POST_DETAIL_BATCH_SIZE - archived.size());
         List<String> ids = new ArrayList<>(metricIds.subList(0, metricCount));
@@ -1922,6 +1922,21 @@ public class TwitterApiIoProvider {
         var base = existing != null && existing.profile() != null ? existing
                 : AccountStore.merge(null, profile, syncTo, List.of(), List.of(), List.of(), List.of(), null);
         return fetchTweetBatchChunksAsync(baseUrl, base, ids, archived, apiKey, pacer, deadline, degraded);
+    }
+
+    public record RetriedReportPosts(List<RawTweet> tweets, Map<String, Long> observedAt, Set<String> attempted,
+            Set<String> confirmedAbsent) {}
+
+    /** Retry only the claimed IDs, using the public status endpoint and the normal author/time checks. */
+    public RetriedReportPosts retryReportPosts(AccountStore.StoredAccount existing, Map<String, Long> archived) {
+        String baseUrl = trimTrailingSlash(properties.getTwitterapiIoBaseUrl());
+        if (archived.isEmpty() || !useFreeSource(baseUrl + "/twitter/tweets?tweet_ids=" + archived.keySet().iterator().next())) {
+            return new RetriedReportPosts(List.of(), Map.of(), Set.of(), Set.of());
+        }
+        var result = fetchTweetBatchChunksAsync(baseUrl, existing, List.copyOf(archived.keySet()), archived, "",
+                pacerFor(""), Instant.now().plusSeconds(20), new AtomicBoolean(), true).join();
+        return new RetriedReportPosts(result.refreshedTweets(), result.observedAtById(),
+                Set.copyOf(result.attemptedIds()), result.confirmedDeletedIds());
     }
 
     private CompletableFuture<DailyMetricRefreshResult> fetchTweetBatchChunksAsync(
@@ -1934,6 +1949,12 @@ public class TwitterApiIoProvider {
             Instant deadline,
             AtomicBoolean degraded
     ) {
+        return fetchTweetBatchChunksAsync(baseUrl, existing, ids, archived, apiKey, pacer, deadline, degraded, false);
+    }
+
+    private CompletableFuture<DailyMetricRefreshResult> fetchTweetBatchChunksAsync(String baseUrl,
+            AccountStore.StoredAccount existing, List<String> ids, Map<String, Long> archived, String apiKey,
+            KeyPacer pacer, Instant deadline, AtomicBoolean degraded, boolean claimedRetry) {
         if (ids.isEmpty() || Instant.now().isAfter(deadline)) {
             return CompletableFuture.completedFuture(DailyMetricRefreshResult.empty());
         }
@@ -2031,7 +2052,7 @@ public class TwitterApiIoProvider {
                     anyBatchFailed = true;
                 }
             }
-            if (!archived.isEmpty()) {
+            if (!claimedRetry && !archived.isEmpty()) {
                 Set<String> unavailable = new HashSet<>(attemptedIds);
                 unavailable.retainAll(archived.keySet());
                 unavailable.removeAll(observedAtById.keySet());

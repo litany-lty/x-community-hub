@@ -628,14 +628,22 @@ public final class AnalyticsReportModels {
             String error,
             String refreshId,
             Instant cycleStartedAt,
-            boolean newerResultAvailable
+            boolean newerResultAvailable,
+            Instant nextRetryAt
     ) {
+        public BackgroundRefreshStatus(String state, Instant startedAt, Instant completedAt, String error,
+                String refreshId, Instant cycleStartedAt, boolean newerResultAvailable) {
+            this(state, startedAt, completedAt, error, refreshId, cycleStartedAt, newerResultAvailable, null);
+        }
+        public static BackgroundRefreshStatus waiting(Instant nextRetryAt) {
+            return new BackgroundRefreshStatus("RETRY_WAIT", null, null, "", "", null, false, nextRetryAt);
+        }
         public BackgroundRefreshStatus(String state, Instant startedAt, Instant completedAt, String error,
                 String refreshId, Instant cycleStartedAt) {
             this(state, startedAt, completedAt, error, refreshId, cycleStartedAt, false);
         }
         public BackgroundRefreshStatus withNewerResult() {
-            return new BackgroundRefreshStatus(state, startedAt, completedAt, error, refreshId, cycleStartedAt, true);
+            return new BackgroundRefreshStatus(state, startedAt, completedAt, error, refreshId, cycleStartedAt, true, nextRetryAt);
         }
         public BackgroundRefreshStatus(String state, Instant startedAt, Instant completedAt, String error, String refreshId) {
             this(state, startedAt, completedAt, error, refreshId, null);
@@ -658,6 +666,10 @@ public final class AnalyticsReportModels {
             DailyCacheStatus dailyCacheStatus,
             BackgroundRefreshStatus backgroundRefreshStatus
     ) {
+        public static MultiPeriodDashboardBundle awaitingFirstSnapshot(BackgroundRefreshStatus status) {
+            return new MultiPeriodDashboardBundle(null, null, null, 0, true, null, 0, null, null, null, status);
+        }
+
         public MultiPeriodDashboardBundle(CommunityDashboardReport month, CommunityDashboardReport week,
                 CommunityDashboardReport day, int coveredWindowDays, boolean hasMoreHistoryForTarget,
                 Instant coveredUntil, int pendingRelationshipChecks, CommunityDashboardReport hours24,

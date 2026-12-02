@@ -206,6 +206,7 @@ public class CommunityHubService {
     private final Map<String, Top50Retry> volatileTop50Retries = new ConcurrentHashMap<>();
     private final AtomicInteger activeForegroundSyncs = new AtomicInteger(0);
     private final AtomicBoolean silentHistoryRunning = new AtomicBoolean(false);
+    private final AtomicBoolean reportRetryRunning = new AtomicBoolean();
     private final ConcurrentHashMap<String, Long> silentHistoryLastAttemptMs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> silentHistoryDegradedCooldownUntilMs = new ConcurrentHashMap<>();
     private volatile long silentHistoryBudgetCooldownUntilMs = 0L;
@@ -422,8 +423,9 @@ public class CommunityHubService {
         BackgroundRefreshStatus previous = backgroundRefreshStatuses.get(key);
         MultiPeriodDashboardBundle bundle = analyzeWorkspaceBundle(rawHandle, targetPeriod, requestedProvider, forceRefresh,
                 clientIp, expectedAccountId, continueRelations, false, preferStored);
-        BackgroundRefreshStatus status = backgroundRefreshStatuses.get(key);
-        if (status == null) return bundle;
+        BackgroundRefreshStatus status = workspaceRefreshStatus(handleKey, requestedProvider, expectedAccountId);
+        if ("IDLE".equals(status.state())) return bundle;
+        if ("RETRY_WAIT".equals(status.state())) return bundle.withBackgroundRefreshStatus(status);
         boolean queuedDuringRequest = preferStored && bundle.hours24() != null && bundle.hours24().fromCache()
                 && (previous == null || !Objects.equals(previous.refreshId(), status.refreshId()) || "RUNNING".equals(previous.state()));
         if (queuedDuringRequest && Set.of("SUCCEEDED", "PARTIAL", "CACHED").contains(status.state())) {
@@ -564,7 +566,7 @@ public class CommunityHubService {
             // Every request reads real persistence under the same account lock, including cold starts.
             boolean authorCaller = isAuthorIdentity(handleKey, expectedAccountId);
             boolean fromScheduledRetry = scheduledRetryKey != null && !scheduledRetryKey.isBlank();
-            boolean explicitActiveRefresh = forceRefresh && !fromScheduledRetry;
+            boolean explicitActiveRefresh = forceRefresh && !fromScheduledRetry && !backgroundExecution;
             if (authorCaller && explicitActiveRefresh) {
                 if (twitterApiIoProvider != null) {
                     twitterApiIoProvider.resetFreeCircuitForActiveSync();
@@ -580,6 +582,14 @@ public class CommunityHubService {
                     rawStored != null && retainsOwnerHistory(rawStored.profile()));
             quotaEntry = usageWithProvenCompletion(quotaEntry, stored, zone);
             boolean completedDaily = isDailyRefreshComplete(stored);
+            if (preferStored && !forceRefresh && !backgroundExecution
+                    && workspaceRetryFor(resolvedMode, expectedAccountId) != null) {
+                if (stored == null) return MultiPeriodDashboardBundle.awaitingFirstSnapshot(
+                        workspaceRefreshStatus(handle, requestedProvider, expectedAccountId));
+                return serveStoredWorkspace(cacheKey, rawHandle, handleKey, resolvedPeriod, requestedProvider, clientIp,
+                        expectedAccountId, stored, active, completedDaily, quotaEntry, zone, today, initialRank,
+                        configuredTtl, now, algoFp, "已返回上次入库数据，后台补采已排队。", false);
+            }
             boolean enforceHourlyCache = !authorCaller;
             boolean freshDaily = enforceHourlyCache && completedDaily && completedWithinHour(stored, quotaEntry, now);
             boolean exhaustedDailyAttempts = enforceHourlyCache
@@ -587,10 +597,10 @@ public class CommunityHubService {
                     && !dailyCanContinue(stored);
             if (preferStored && forceRefresh && !backgroundExecution && resolvedMode != ProviderMode.DEMO
                     && stored != null && !freshDaily && !exhaustedDailyAttempts) {
-                return serveStoredAndScheduleRefresh(
+                return serveStoredWorkspace(
                         cacheKey, rawHandle, handleKey, resolvedPeriod, requestedProvider, clientIp, expectedAccountId,
                         stored, active, completedDaily, quotaEntry, zone, today, initialRank, configuredTtl, now, algoFp,
-                        "已返回最近一次完整入库快照；后台刷新已受理。");
+                        "已返回最近一次完整入库快照；后台刷新已受理。", true);
             }
             Instant checkedNow = Instant.now();
             boolean coalesced = !backgroundExecution && active != null && active != activeSnapshot
@@ -649,10 +659,10 @@ public class CommunityHubService {
                     && resolvedMode != ProviderMode.DEMO && stored != null
                     && !freshDaily && !exhaustedDailyAttempts
                     && !reuseRecentAttempt) {
-                return serveStoredAndScheduleRefresh(
+                return serveStoredWorkspace(
                         cacheKey, rawHandle, handleKey, resolvedPeriod, requestedProvider, clientIp, expectedAccountId,
                         stored, active, completedDaily, quotaEntry, zone, today, initialRank, configuredTtl, now, algoFp,
-                        "已返回最近一次完整入库快照；后台刷新已受理。");
+                        "已返回最近一次完整入库快照；后台刷新已受理。", true);
             }
             if (resolvedMode == ProviderMode.DEMO && cacheValid && !forceRefresh) {
                 AccessPolicy policy = buildAccessPolicy(handleKey, active.snapshot(), quotaEntry, zone, today, initialRank);
@@ -762,7 +772,7 @@ public class CommunityHubService {
             String scopedCaller = authorCaller ? com.xops.hub.provider.PaidCapabilityGate.PRIVILEGED_USERNAME : handleKey;
             String workspaceRetryKey = fromScheduledRetry
                     ? scheduledRetryKey
-                    : (authorCaller ? "workspace-sync:elidlicom:" : "workspace-free-sync:" + handleKey + ":") + today;
+                    : (authorCaller ? "workspace-sync:elidlicom:" : "workspace-free-sync:" + ownerKey + ":") + today;
             TwitterApiIoProvider.SyncOutcome outcome;
             AccountStore.StoredAccount savedReport;
             activeForegroundSyncs.incrementAndGet();
@@ -783,6 +793,15 @@ public class CommunityHubService {
                                 handle, baseStore, targetSyncHours, doHeadSync, lightweightDaily, null, expectedAccountId);
                 verifyAccountOwner(outcome.store().profile(), handleKey, expectedAccountId);
                 savedReport = saveReportStore(handleKey, expectedAccountId, stored, outcome.store(), quotaEntry);
+                if (canQueueWorkspaceRetry(expectedAccountId)) {
+                    if (outcome.degraded() || outcome.dailyMetricBatchFailed()) {
+                        rememberWorkspaceFailure(expectedAccountId, handleKey, workspaceRetryKey);
+                    } else if (isDailyRefreshComplete(savedReport) && assistantStore.tx(tx -> tx.clearWorkspaceRetry(expectedAccountId))
+                            && !backgroundRefreshes.containsKey(cacheKey)) {
+                        backgroundRefreshStatuses.put(cacheKey, new BackgroundRefreshStatus("SUCCEEDED", requestedAt, Instant.now(),
+                                "", java.util.UUID.randomUUID().toString(), savedReport.syncedAtInstant()));
+                    }
+                }
                 if (paidCapabilityGate != null && (authorCaller || properties.isFxtwitterEnabled())) {
                     String retryCategory = authorCaller ? "twitterapi_io_read" : "fxtwitter_free_read";
                     if (outcome.degraded()) {
@@ -800,12 +819,14 @@ public class CommunityHubService {
                     }
                 }
             } catch (XDataProviderException ex) {
-                boolean retryableFreeFailure = !authorCaller
-                        && properties.isFxtwitterEnabled()
-                        && ex.getStatusCode() != 401
-                        && ex.getStatusCode() != 403
-                        && ex.getStatusCode() != 404;
-                if (paidCapabilityGate != null && (authorCaller || retryableFreeFailure)) {
+                boolean retryable = temporaryReportFailure(ex);
+                if (canQueueWorkspaceRetry(expectedAccountId)) {
+                    if (retryable) rememberWorkspaceFailure(expectedAccountId, handleKey, workspaceRetryKey);
+                    else if (assistantStore.tx(tx -> tx.clearWorkspaceRetry(expectedAccountId)) && !backgroundRefreshes.containsKey(cacheKey)) {
+                        backgroundRefreshStatuses.put(cacheKey, new BackgroundRefreshStatus("FAILED", requestedAt, Instant.now(), ex.getMessage()));
+                    }
+                }
+                if (paidCapabilityGate != null && retryable && (authorCaller || properties.isFxtwitterEnabled())) {
                     String retryCategory = authorCaller ? "twitterapi_io_read" : "fxtwitter_free_read";
                     paidCapabilityGate.scheduleIdempotentRetry(
                             workspaceRetryKey,
@@ -820,6 +841,9 @@ public class CommunityHubService {
                 if (stored != null && stored.profile() != null && temporaryReportFailure(ex)) {
                     return reportAfterTemporaryFailure(stored, ex, handleKey, quotaEntry, zone, today, initialRank,
                             configuredTtl, now, cacheKey, algoFp);
+                }
+                if (retryable && preferStored && !backgroundExecution && canQueueWorkspaceRetry(expectedAccountId)) {
+                    return MultiPeriodDashboardBundle.awaitingFirstSnapshot(workspaceRefreshStatus(handle, requestedProvider, expectedAccountId));
                 }
                 throw ex;
             } finally {
@@ -860,7 +884,7 @@ public class CommunityHubService {
 
     private static boolean temporaryReportFailure(XDataProviderException ex) {
         return switch (ex.getStatusCode()) {
-            case 429, 500, 502, 503, 504 -> true;
+            case 408, 429, 500, 502, 503, 504 -> true;
             default -> false;
         };
     }
@@ -887,12 +911,12 @@ public class CommunityHubService {
         return refreshWorkspaceTimestamps(bundle, true, ttl, expires, policy);
     }
 
-    private MultiPeriodDashboardBundle serveStoredAndScheduleRefresh(
+    private MultiPeriodDashboardBundle serveStoredWorkspace(
             String cacheKey, String rawHandle, String handleKey, ReportPeriod resolvedPeriod,
             String requestedProvider, String clientIp, String expectedAccountId,
             AccountStore.StoredAccount stored, CachedSnapshot active, boolean completedDaily,
             UserUsageEntry quotaEntry, ZoneId zone, String today, Integer initialRank,
-            long configuredTtl, Instant now, String algoFp, String notice
+            long configuredTtl, Instant now, String algoFp, String notice, boolean scheduleRefresh
     ) {
         Instant expires = dailyRefreshExpiresAt(stored, quotaEntry, now);
         if (active != null && active.bundle() != null && active.snapshot() != null
@@ -900,7 +924,7 @@ public class CommunityHubService {
                 && Objects.equals(stored.syncedAtInstant(), active.snapshot().fetchedAt())
                 && Objects.equals(algoFp, active.algoFingerprint())) {
             AccessPolicy cachedPolicy = buildAccessPolicy(handleKey, active.snapshot(), quotaEntry, zone, today, initialRank);
-            scheduleWorkspaceRefresh(cacheKey, rawHandle, resolvedPeriod, requestedProvider,
+            if (scheduleRefresh) scheduleWorkspaceRefresh(cacheKey, rawHandle, resolvedPeriod, requestedProvider,
                     clientIp, expectedAccountId);
             return refreshWorkspaceTimestamps(active.bundle(), true, configuredTtl, expires, cachedPolicy)
                     .withDailyCacheStatus(dailyCacheStatus(stored, quotaEntry, false));
@@ -913,7 +937,7 @@ public class CommunityHubService {
                 .withDailyCacheStatus(dailyCacheStatus(stored, quotaEntry, false));
         if (configuredTtl > 0) putSnapshotCache(cacheKey, persisted, immediate,
                 configuredTtl, expires, algoFp);
-        scheduleWorkspaceRefresh(cacheKey, rawHandle, resolvedPeriod, requestedProvider,
+        if (scheduleRefresh) scheduleWorkspaceRefresh(cacheKey, rawHandle, resolvedPeriod, requestedProvider,
                 clientIp, expectedAccountId);
         return refreshWorkspaceTimestamps(immediate, true, configuredTtl, expires, policy);
     }
@@ -990,6 +1014,8 @@ public class CommunityHubService {
             String provider, String clientIp, String accountId) {
         String handle = HandleNormalizer.normalize(rawHandle);
         String handleKey = validateIsolatedHandleKey(handle);
+        BackgroundRefreshStatus status = workspaceRefreshStatus(handleKey, provider, accountId);
+        if ("RETRY_WAIT".equals(status.state())) return status;
         String key = resolveProviderMode(provider).name() + ":" + accountOwnerKey(handleKey, accountId);
         scheduleWorkspaceRefresh(key, handle, period != null ? period : ReportPeriod.HOURS_24,
                 provider, clientIp, accountId);
@@ -999,9 +1025,165 @@ public class CommunityHubService {
 
     public BackgroundRefreshStatus workspaceRefreshStatus(String rawHandle, String provider, String accountId) {
         String handleKey = validateIsolatedHandleKey(HandleNormalizer.normalize(rawHandle));
-        String key = resolveProviderMode(provider).name() + ":" + accountOwnerKey(handleKey, accountId);
-        return backgroundRefreshStatuses.getOrDefault(key,
-                new BackgroundRefreshStatus("IDLE", null, null, ""));
+        var mode = resolveProviderMode(provider);
+        String key = mode.name() + ":" + accountOwnerKey(handleKey, accountId);
+        var status = backgroundRefreshStatuses.get(key);
+        if (status != null && "RUNNING".equals(status.state())) return status;
+        var retry = workspaceRetryFor(mode, accountId);
+        if (retry != null) {
+            long now = System.currentTimeMillis();
+            if (retry.leaseUntil() > now) return new BackgroundRefreshStatus("RUNNING",
+                    Instant.ofEpochMilli(retry.leaseUntil() - AssistantStore.READ_RETRY_LEASE_MS), null, "", Long.toString(retry.leaseUntil()));
+            long next = Math.max(retry.dueAt(), now + twitterApiIoProvider.freeSearchCircuitRemainingMs());
+            var fast = paidCapabilityGate == null ? null : paidCapabilityGate.getRetrySnapshot(retry.fastKey());
+            if (fast != null && fast.state() == PaidCapabilityGate.RetryState.PENDING) next = Math.min(next, fast.nextRetryAtEpochMs());
+            return BackgroundRefreshStatus.waiting(Instant.ofEpochMilli(Math.max(now, next)));
+        }
+        return status != null ? status : new BackgroundRefreshStatus("IDLE", null, null, "");
+    }
+
+    private boolean canQueueWorkspaceRetry(String accountId) {
+        return assistantStore != null && accountId != null && !accountId.isBlank()
+                && twitterApiIoProvider != null && twitterApiIoProvider.canReadTimelineForFree("");
+    }
+
+    private AssistantStore.WorkspaceRetry workspaceRetryFor(ProviderMode mode, String accountId) {
+        return mode == ProviderMode.TWITTERAPI_IO && canQueueWorkspaceRetry(accountId)
+                ? assistantStore.tx(tx -> tx.workspaceRetry(accountId)) : null;
+    }
+
+    private void rememberWorkspaceFailure(String accountId, String handle, String fastKey) {
+        long now = System.currentTimeMillis();
+        long cooldown = twitterApiIoProvider.freeSearchCircuitRemainingMs();
+        assistantStore.tx(tx -> { tx.rememberWorkspaceFailure(accountId, handle, fastKey, now, cooldown); return null; });
+    }
+
+    @Scheduled(initialDelay = 60_000L, fixedDelay = 60_000L)
+    public void scheduledReportReadRetries() {
+        if (assistantStore == null || hasActiveForegroundWork() || !reportRetryRunning.compareAndSet(false, true)) return;
+        silentHistoryExecutor.submit(() -> {
+            try {
+                runDueReportReadRetries();
+            } catch (RuntimeException ex) {
+                log.warn("report_read_retry worker_failed", ex);
+            } finally {
+                reportRetryRunning.set(false);
+            }
+        });
+    }
+
+    /** One bounded pass. Read leases survive worker death and are acknowledged after the snapshot is saved. */
+    public void runDueReportReadRetries() {
+        if (assistantStore == null || twitterApiIoProvider == null || hasActiveForegroundWork()
+                || !twitterApiIoProvider.canReadTimelineForFree("")) return;
+        var job = assistantStore.tx(tx -> tx.claimWorkspaceRetry(System.currentTimeMillis()));
+        if (job != null) retryWorkspace(job);
+        if (hasActiveForegroundWork() || !twitterApiIoProvider.isFreeInboundConfigured()) return;
+        String uid = assistantStore.boundOwnerId();
+        long now = System.currentTimeMillis();
+        if (!uid.isBlank() && assistantStore.tx(tx -> tx.hasDueReportPosts(uid, now))) {
+            OwnerArchiveAccess.duringRefresh(properties.getDiskCacheDir(), uid, () -> { retryMissingReportPosts(uid); return null; });
+        }
+    }
+
+    private void retryWorkspace(AssistantStore.WorkspaceRetry job) {
+        long now = System.currentTimeMillis();
+        long notBefore = now + twitterApiIoProvider.freeSearchCircuitRemainingMs();
+        var fast = paidCapabilityGate == null ? null : paidCapabilityGate.getRetrySnapshot(job.fastKey());
+        if (fast != null && fast.state() == PaidCapabilityGate.RetryState.PENDING) {
+            notBefore = Math.max(notBefore, Math.max(now + 60_000L, fast.nextRetryAtEpochMs()));
+        }
+        if (notBefore > now) {
+            long due = notBefore;
+            assistantStore.tx(tx -> { tx.parkWorkspaceRetry(job, due); return null; });
+            return;
+        }
+        String uid = job.accountId();
+        String handle = validateIsolatedHandleKey(HandleNormalizer.normalize(job.handle()));
+        String ownerKey = accountOwnerKey(handle, uid);
+        String cacheKey = ProviderMode.TWITTERAPI_IO.name() + ":" + ownerKey;
+        Instant started = Instant.ofEpochMilli(now);
+        try {
+            OwnerArchiveAccess.duringRefresh(properties.getDiskCacheDir(), uid, () -> {
+                var before = loadStore(handle, uid);
+                var outcome = PaidCapabilityGate.withCaller(handle, uid, false,
+                        () -> twitterApiIoProvider.syncStoreByHours(handle, before, 24, !canContinueDailyRefresh(before, started), true, null, uid));
+                verifyAccountOwner(outcome.store().profile(), handle, uid);
+                synchronized (fetchLockFor(ownerKey)) {
+                    if (!job.equals(assistantStore.tx(tx -> tx.workspaceRetry(uid)))) return null;
+                    var latest = loadStore(handle, uid);
+                    var merged = latest == before ? outcome.store()
+                            : AccountStore.mergeStoredSlice(before, latest, outcome.store(), retainsOwnerHistory(outcome.store().profile()));
+                    var saved = saveReportStore(handle, uid, latest, merged, readUsageSnapshot(ownerKey));
+                    snapshotCache.remove(cacheKey);
+                    if (isDailyRefreshComplete(saved) && !outcome.degraded() && !outcome.dailyMetricBatchFailed()) {
+                        recordWorkspaceSyncSuccess(ownerKey, latest, saved, resolveZoneId());
+                        assistantStore.tx(tx -> { tx.finishWorkspaceRetry(job); return null; });
+                        backgroundRefreshStatuses.put(cacheKey, new BackgroundRefreshStatus("SUCCEEDED", started, Instant.now(), "",
+                                java.util.UUID.randomUUID().toString(), saved.syncedAtInstant()));
+                        log.info("report_read_retry workspace=completed");
+                    } else if (outcome.progressed() && !outcome.degraded() && !outcome.dailyMetricBatchFailed() && dailyCanContinue(saved)) {
+                        assistantStore.tx(tx -> { tx.parkWorkspaceRetry(job, System.currentTimeMillis() + 60_000L); return null; });
+                    } else {
+                        assistantStore.tx(tx -> { tx.failWorkspaceRetry(job, System.currentTimeMillis()); return null; });
+                    }
+                }
+                return null;
+            });
+        } catch (RuntimeException ex) {
+            synchronized (fetchLockFor(ownerKey)) {
+                if (!job.equals(assistantStore.tx(tx -> tx.workspaceRetry(uid)))) return;
+                if (ex instanceof XDataProviderException failure && !temporaryReportFailure(failure)) {
+                    assistantStore.tx(tx -> { tx.finishWorkspaceRetry(job); return null; });
+                    backgroundRefreshStatuses.put(cacheKey, new BackgroundRefreshStatus("FAILED", started, Instant.now(), failure.getMessage()));
+                } else {
+                    assistantStore.tx(tx -> { tx.failWorkspaceRetry(job, System.currentTimeMillis()); return null; });
+                }
+            }
+            log.warn("report_read_retry workspace_failed type={} status={}", ex.getClass().getSimpleName(),
+                    ex instanceof XDataProviderException failure ? failure.getStatusCode() : 0);
+        }
+    }
+
+    private void retryMissingReportPosts(String uid) {
+        var before = findAuthorStoredAccount();
+        if (!belongsToId(before, uid)) return;
+        String handle = validateIsolatedHandleKey(before.profile().username());
+        String ownerKey = accountOwnerKey(handle, uid);
+        long now = System.currentTimeMillis();
+        long lease = now + AssistantStore.READ_RETRY_LEASE_MS;
+        var claimed = assistantStore.tx(tx -> tx.claimReportPosts(uid, before.tweets().stream().map(AccountStore.StoredTweet::id).toList(),
+                now - AccountStore.RECORD_RETENTION.toMillis(), Math.min(now, before.syncedAt() * 1000 + 999), now, 25));
+        if (claimed.isEmpty()) return;
+        try {
+            var result = PaidCapabilityGate.withCaller(handle, uid, false, () -> twitterApiIoProvider.retryReportPosts(before, claimed));
+            saveRetriedReportPosts(handle, ownerKey, uid, lease, claimed.keySet(), result);
+        } catch (RuntimeException ex) {
+            assistantStore.tx(tx -> { tx.finishReportPosts(uid, lease, List.of(), claimed.keySet(), Set.of(), System.currentTimeMillis()); return null; });
+            log.warn("report_read_retry posts_deferred={} reason={}", claimed.size(), ex.getClass().getSimpleName());
+        }
+    }
+
+    private void saveRetriedReportPosts(String handle, String ownerKey, String uid, long lease, Set<String> claimed,
+            TwitterApiIoProvider.RetriedReportPosts result) {
+        synchronized (fetchLockFor(ownerKey)) {
+            var latest = loadStore(handle, uid);
+            if (!belongsToId(latest, uid) || !uid.equals(assistantStore.boundOwnerId())) return;
+            var stored = latest.tweets().stream().map(AccountStore.StoredTweet::id).collect(java.util.stream.Collectors.toSet());
+            var recovered = result.tweets().stream().filter(t -> !stored.contains(t.id())).toList();
+            if (!recovered.isEmpty()) {
+                var merged = AccountStore.merge(latest, latest.profile(), latest.syncedAtInstant(), recovered, List.of(),
+                        List.of(), List.of(), null, result.observedAt(), retainsOwnerHistory(latest.profile()));
+                saveStore(handle, uid, merged);
+                snapshotCache.remove(ProviderMode.TWITTERAPI_IO.name() + ":" + ownerKey);
+                recovered.forEach(t -> stored.add(t.id()));
+            }
+            stored.retainAll(claimed);
+            var failed = new LinkedHashSet<>(result.attempted());
+            failed.removeAll(stored);
+            assistantStore.tx(tx -> { tx.finishReportPosts(uid, lease, stored, failed, result.confirmedAbsent(), System.currentTimeMillis()); return null; });
+            log.info("report_read_retry posts_claimed={} saved={} failed={}", claimed.size(), stored.size(), failed.size());
+        }
     }
 
     @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
@@ -2883,8 +3065,10 @@ public class CommunityHubService {
                         uid,
                         "静默历史回填暂未推进",
                         () -> {
+                            long delay = usePureFreeSilent ? twitterApiIoProvider.freeSearchCircuitRemainingMs() : 0;
+                            if (delay > 0 && paidCapabilityGate.deferRunningRetry(ownerSilentTimelineKey,
+                                    System.currentTimeMillis() + delay)) return;
                             silentHistoryDegradedCooldownUntilMs.remove(ownerKey);
-                            twitterApiIoProvider.resetFreeCircuitForActiveSync();
                             runOneSilentTop10HistoryStepNow();
                         }, false, !usePureFreeSilent
                 );
@@ -3012,7 +3196,8 @@ public class CommunityHubService {
         return computed;
     }
 
-    private AccountStore.StoredAccount findAuthorStoredAccount() {
+    /** Reads the bound author's existing report without starting a refresh. */
+    public AccountStore.StoredAccount findAuthorStoredAccount() {
         var binding = assistantStore == null ? null : assistantStore.tx(AssistantStore.Tx::ownerBinding);
         String id = com.xops.hub.model.AuthorIdentity.trustedId(binding == null ? null : binding.path("accountId").asText());
         String handle = binding == null ? AUTHOR_USERNAME : binding.path("username").asText(AUTHOR_USERNAME);
