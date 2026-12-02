@@ -34,6 +34,8 @@ import java.util.function.Function;
 import java.util.function.ToDoubleFunction;
 
 import static com.xops.hub.assistant.AssistantStore.object;
+import static com.xops.hub.config.XOpsProperties.DEFAULT_AUTO_REPOST_QUIET_END_HOUR;
+import static com.xops.hub.config.XOpsProperties.DEFAULT_AUTO_REPOST_QUIET_START_HOUR;
 
 @Service
 public class AutoRepostService {
@@ -233,15 +235,12 @@ public class AutoRepostService {
         this.clock = clock;
     }
 
-    static final int DEFAULT_QUIET_START_HOUR = 12;
-    static final int DEFAULT_QUIET_END_HOUR = 24;
-
     int quietStartHour() {
-        return properties != null ? properties.getAutoRepostQuietStartHour() : DEFAULT_QUIET_START_HOUR;
+        return properties != null ? properties.getAutoRepostQuietStartHour() : DEFAULT_AUTO_REPOST_QUIET_START_HOUR;
     }
 
     int quietEndHour() {
-        return properties != null ? properties.getAutoRepostQuietEndHour() : DEFAULT_QUIET_END_HOUR;
+        return properties != null ? properties.getAutoRepostQuietEndHour() : DEFAULT_AUTO_REPOST_QUIET_END_HOUR;
     }
 
     boolean isInAutoRepostQuietWindow(long epochMs) {
@@ -3507,7 +3506,7 @@ public class AutoRepostService {
     }
 
     /**
-     * Shared interval dispatcher outside quiet hours (00:00:00–11:59:59 CST by default):
+     * Shared interval dispatcher for the configured Beijing publishing window:
      * enforces the single global @elidlicom time lock (1h + 1~20m jitter or configured minutes),
      * coordinates both Auto Quote-Repost and High-Traffic Pure-Text Wash-Rewrite, and schedules
      * the exact next wakeup so multiple interval sends happen reliably across the active window.

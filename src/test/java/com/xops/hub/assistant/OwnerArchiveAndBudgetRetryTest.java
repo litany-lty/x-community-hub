@@ -171,7 +171,7 @@ class OwnerArchiveAndBudgetRetryTest {
     }
 
     @Test
-    void backlogReconcilerExpiresStaleRetriesCapsQueueToTwoAndPreventsMidnightBurst() {
+    void backlogReconcilerCapsTheQueueAndMovesLegacyMidnightRetriesToOneAm() {
         var store = new AssistantStore(dir.resolve("backlog"), mapper);
         var now = new AtomicLong(Instant.parse("2026-11-29T15:50:00Z").toEpochMilli()); // 23:50 CST (quiet hours)
         var clock = mock(Clock.class);
@@ -247,8 +247,17 @@ class OwnerArchiveAndBudgetRetryTest {
                 assertThat(gate.getRetrySnapshot("auto-repost:" + canceledId)).isNull();
             }
 
-            // Advance past midnight quiet hours (00:00:10 CST): ONLY 1 tweet sends; the 2nd hits global/author CD!
+            // Older records were scheduled at midnight. Restore both without spending a retry or sending early.
             now.set(Instant.parse("2026-11-29T16:00:10Z").toEpochMilli());
+            gate.runDueRetries();
+            verifyNoInteractions(publish);
+            long openingRetryAt = Instant.parse("2026-11-29T17:00:05Z").toEpochMilli();
+            for (String id : List.of("4003", "4004")) {
+                var pending = gate.getRetrySnapshot("auto-repost:" + id);
+                assertThat(pending.nextRetryAtEpochMs()).isEqualTo(openingRetryAt);
+                assertThat(pending.retryCount()).isZero();
+            }
+            now.set(openingRetryAt);
             gate.runDueRetries();
 
             verify(publish, org.mockito.Mockito.times(1)).createTweet(

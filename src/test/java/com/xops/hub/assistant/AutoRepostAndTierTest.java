@@ -2,6 +2,7 @@ package com.xops.hub.assistant;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.xops.hub.config.XOpsProperties;
 import com.xops.hub.controller.ApiExceptionHandler;
 import com.xops.hub.controller.XOAuthController;
 import com.xops.hub.model.AnalyticsReportModels.AuthenticatedXUser;
@@ -1556,30 +1557,28 @@ class AutoRepostAndTierTest {
     }
 
     @Test
-    void autoRepostQuietWindowBlocksAllAutomaticPushesBetweenNoonAndMidnight() throws Exception {
+    void regularAutomaticDispatchUsesTheOneToElevenBeijingWindow() throws Exception {
         ZoneId shanghai = ZoneId.of("Asia/Shanghai");
-        assertThat(com.xops.hub.config.XOpsProperties.isQuietHour(
-                ZonedDateTime.of(2026, 11, 26, 0, 0, 0, 0, shanghai).toInstant().toEpochMilli(), shanghai, 12, 24)).isFalse();
-        assertThat(com.xops.hub.config.XOpsProperties.isQuietHour(
-                ZonedDateTime.of(2026, 11, 26, 11, 59, 59, 0, shanghai).toInstant().toEpochMilli(), shanghai, 12, 24)).isFalse();
-        assertThat(com.xops.hub.config.XOpsProperties.isQuietHour(
-                ZonedDateTime.of(2026, 11, 26, 12, 0, 0, 0, shanghai).toInstant().toEpochMilli(), shanghai, 12, 24)).isTrue();
-        assertThat(com.xops.hub.config.XOpsProperties.isQuietHour(
-                ZonedDateTime.of(2026, 11, 26, 17, 30, 0, 0, shanghai).toInstant().toEpochMilli(), shanghai, 12, 24)).isTrue();
-        assertThat(com.xops.hub.config.XOpsProperties.isQuietHour(
-                ZonedDateTime.of(2026, 11, 26, 23, 59, 59, 0, shanghai).toInstant().toEpochMilli(), shanghai, 12, 24)).isTrue();
-        assertThat(com.xops.hub.config.XOpsProperties.isQuietHour(
-                ZonedDateTime.of(2026, 11, 27, 0, 0, 0, 0, shanghai).toInstant().toEpochMilli(), shanghai, 12, 24)).isFalse();
-
-        long eveningMs = ZonedDateTime.of(2026, 11, 26, 21, 0, 0, 0, shanghai).toInstant().toEpochMilli();
-        long expectedWakeMs = ZonedDateTime.of(2026, 11, 27, 0, 0, 5, 0, shanghai).toInstant().toEpochMilli();
-        assertThat(com.xops.hub.config.XOpsProperties.nextQuietWindowEndEpochMs(eveningMs, shanghai, 12, 24))
-                .isEqualTo(expectedWakeMs);
+        var day = java.time.LocalDate.of(2026, 11, 26);
+        Instant opening = day.atTime(1, 0).atZone(shanghai).toInstant();
+        Instant closing = day.atTime(11, 0).atZone(shanghai).toInstant();
+        Instant midnight = day.plusDays(1).atStartOfDay(shanghai).toInstant();
+        long nextWake = day.plusDays(1).atTime(1, 0, 5).atZone(shanghai).toInstant().toEpochMilli();
+        var defaults = new XOpsProperties();
+        assertThat(defaults.isAutoRepostQuietHour(opening.minusMillis(1).toEpochMilli(), shanghai)).isTrue();
+        assertThat(defaults.isAutoRepostQuietHour(opening.toEpochMilli(), shanghai)).isFalse();
+        assertThat(defaults.isAutoRepostQuietHour(closing.minusMillis(1).toEpochMilli(), shanghai)).isFalse();
+        for (Instant quiet : List.of(closing, midnight.minusMillis(1), midnight)) {
+            assertThat(defaults.isAutoRepostQuietHour(quiet.toEpochMilli(), shanghai)).isTrue();
+            assertThat(XOpsProperties.nextQuietWindowEndEpochMs(quiet.toEpochMilli(), shanghai,
+                    defaults.getAutoRepostQuietStartHour(), defaults.getAutoRepostQuietEndHour())).isEqualTo(nextWake);
+        }
+        assertThat(XOpsProperties.nextQuietWindowEndEpochMs(midnight.minusMillis(1).toEpochMilli(), shanghai, 12, 24))
+                .isEqualTo(midnight.plusSeconds(5).toEpochMilli());
 
         ObjectMapper mapper = new ObjectMapper();
         AssistantStore quietStore = new AssistantStore(tempDir.resolve("quiet-hours-store"), mapper);
-        Instant noonInstant = ZonedDateTime.of(2026, 11, 26, 12, 0, 0, 0, shanghai).toInstant();
-        long enabledAt = noonInstant.minusSeconds(3600).toEpochMilli();
+        long enabledAt = closing.minusSeconds(3600).toEpochMilli();
 
         ObjectNode srcAndMat = quietStore.tx(tx -> {
             tx.put("meta", "owner", mapper.createObjectNode().put("bindingSource", "EXPLICIT").put("accountId", "owner-q").put("username", "elidlicom"));
@@ -1592,6 +1591,7 @@ class AutoRepostAndTierTest {
                     .put("status", "ACTIVE")
                     .put("intervalMinutes", 5)
                     .put("autoRepostEnabled", true)
+                    .put("autoRewriteEnabled", true)
                     .put("autoRepostEnabledAt", enabledAt)
                     .put("autoRepostTextMode", "AI")
                     .put("autoRepostMinScore", 70));
@@ -1603,7 +1603,7 @@ class AutoRepostAndTierTest {
                     .put("text", "Codex Banked reset is live now for all subscribers!")
                     .put("textStatus", "TEXT_ONLY")
                     .put("kind", "POST")
-                    .put("publishedAt", noonInstant.minusSeconds(120).toEpochMilli())
+                    .put("publishedAt", closing.minusSeconds(120).toEpochMilli())
                     .put("sourceUrl", "https://x.com/thsottiaux/status/5100001");
             AssistantWorkflow.ingest(tx, mat);
             tx.put("auto_repost", "5100000", mapper.createObjectNode()
@@ -1612,7 +1612,7 @@ class AutoRepostAndTierTest {
                     .put("username", "thsottiaux")
                     .put("status", "SKIPPED_COOLDOWN")
                     .put("deferredPendingEval", true)
-                    .put("deferredUntilMs", noonInstant.minusSeconds(60).toEpochMilli()));
+                    .put("deferredUntilMs", closing.minusSeconds(60).toEpochMilli()));
             ObjectNode out = mapper.createObjectNode();
             out.set("source", src);
             out.set("material", tx.get("material", "5100001"));
@@ -1626,31 +1626,31 @@ class AutoRepostAndTierTest {
         XOAuthService mockOauth = mock(XOAuthService.class);
         XPublishClient mockPublish = mock(XPublishClient.class);
 
-        for (Instant quietInstant : List.of(noonInstant, Instant.ofEpochMilli(eveningMs))) {
+        for (Instant quietInstant : List.of(closing, midnight)) {
             Clock quietClock = Clock.fixed(quietInstant, shanghai);
             AutoRepostService quietSvc = new AutoRepostService(
                     quietStore, mockSources, mockJudge, mockOauth, mockPublish, quietClock);
             try {
                 assertThat(quietSvc.isInAutoRepostQuietWindow(quietInstant.toEpochMilli())).isTrue();
-                assertThat(quietSvc.isInAutoRepostQuietWindow(
-                        ZonedDateTime.of(2026, 11, 26, 11, 59, 0, 0, shanghai).toInstant().toEpochMilli())).isFalse();
+                assertThat(quietSvc.isInAutoRepostQuietWindow(opening.toEpochMilli())).isFalse();
 
                 quietSvc.processCandidate(source, mat);
+                assertThat(quietSvc.processAuthorRewriteOnce(source, "owner-q", "elidlicom")).isEmpty();
                 quietSvc.enqueueAuthorBatch(source, List.of(mat));
                 quietSvc.recheckDeferredCooldownCandidates();
                 quietSvc.scheduledOwnerIdleRepostCheck();
 
                 ObjectNode patrolResult = quietSvc.runOwnerIdleRepostPatrol();
                 assertThat(patrolResult.path("status").asText()).isEqualTo("QUIET_HOURS");
-                assertThat(patrolResult.path("quietStartHour").asInt()).isEqualTo(12);
-                assertThat(patrolResult.path("quietEndHour").asInt()).isEqualTo(24);
+                assertThat(patrolResult.path("quietStartHour").asInt()).isEqualTo(11);
+                assertThat(patrolResult.path("quietEndHour").asInt()).isEqualTo(1);
                 assertThat(quietStore.<ObjectNode>tx(tx -> tx.get("auto_repost", "5100001"))).isNull();
             } finally {
                 quietSvc.shutdown();
             }
         }
-        verifyNoInteractions(mockJudge);
-        verifyNoInteractions(mockPublish);
+        verify(mockSources, never()).syncSourceMaterialsForRewrite(any(), anyLong());
+        verifyNoInteractions(mockJudge, mockPublish);
     }
 
     @Test
@@ -2188,7 +2188,7 @@ class AutoRepostAndTierTest {
 
         // End-to-end 5-slot sequence: Odd(REPOST) -> Odd(REPOST) -> Forced(REWRITE) -> Even(REWRITE) -> Forced(REPOST)
         ZoneId shanghai = ZoneId.of("Asia/Shanghai");
-        Instant baseTime = ZonedDateTime.of(2026, 11, 27, 0, 10, 0, 0, shanghai).toInstant();
+        Instant baseTime = ZonedDateTime.of(2026, 11, 27, 1, 10, 0, 0, shanghai).toInstant();
         ObjectMapper mapper = new ObjectMapper();
         AssistantStore store = new AssistantStore(tempDir.resolve("order-5slot-store"), mapper);
         TwitterApiIoProvider mockProvider = mock(TwitterApiIoProvider.class);
@@ -2278,7 +2278,7 @@ class AutoRepostAndTierTest {
         List<String> expectedModes = List.of("REPOST", "REPOST", "REWRITE", "REWRITE", "REPOST");
         List<Boolean> expectedForced = List.of(false, false, true, false, true);
         for (int slot = 0; slot < 5; slot++) {
-            Instant slotTime = baseTime.plusSeconds(slot * 90L * 60L); // 00:10, 01:40, 03:10, 04:40, 06:10 CST
+            Instant slotTime = baseTime.plusSeconds(slot * 90L * 60L);
             AutoRepostService svc = new AutoRepostService(store, collector, judge, mockOauth, mockPublish, Clock.fixed(slotTime, shanghai));
             svc.setRandomDrawSupplier(controlledSupplier);
             try {

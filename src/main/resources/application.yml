@@ -105,9 +105,9 @@ xops:
   token-encryption-secret: "${X_TOKEN_ENCRYPTION_SECRET:}"
   scheduler-enabled: ${X_SCHEDULER_ENABLED:true}
   auto-repost-enabled: ${X_AUTO_REPOST_ENABLED:}
-  # 自动引用转发静默时段（Asia/Shanghai 24小时制 [start, end)，默认 12:00-24:00 不做任何自动推送）
-  auto-repost-quiet-start-hour: ${X_AUTO_REPOST_QUIET_START_HOUR:12}
-  auto-repost-quiet-end-hour: ${X_AUTO_REPOST_QUIET_END_HOUR:24}
+  # 普通自动引用和自动改写按北京时间 [01:00, 11:00) 发送。静默时段从 11:00 至次日 01:00。
+  auto-repost-quiet-start-hour: ${X_AUTO_REPOST_QUIET_START_HOUR:11}
+  auto-repost-quiet-end-hour: ${X_AUTO_REPOST_QUIET_END_HOUR:1}
   scheduler-poll-ms: ${X_SCHEDULER_POLL_MS:15000}
   schedule-grace-window-seconds: ${X_SCHEDULE_GRACE_WINDOW_SECONDS:300}
 

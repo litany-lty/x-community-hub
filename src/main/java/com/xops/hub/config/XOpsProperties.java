@@ -5,6 +5,9 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 @ConfigurationProperties(prefix = "xops")
 public class XOpsProperties {
 
+    public static final int DEFAULT_AUTO_REPOST_QUIET_START_HOUR = 11;
+    public static final int DEFAULT_AUTO_REPOST_QUIET_END_HOUR = 1;
+
     private String defaultProvider = "TWITTERAPI_IO";
     private String twitterapiIoKey = "";
     private String twitterapiIoBaseUrl = "https://api.twitterapi.io";
@@ -33,8 +36,8 @@ public class XOpsProperties {
     private String tokenEncryptionSecret = "";
     private boolean schedulerEnabled = true;
     private Boolean autoRepostEnabled;
-    private int autoRepostQuietStartHour = 12;
-    private int autoRepostQuietEndHour = 24;
+    private int autoRepostQuietStartHour = DEFAULT_AUTO_REPOST_QUIET_START_HOUR;
+    private int autoRepostQuietEndHour = DEFAULT_AUTO_REPOST_QUIET_END_HOUR;
     private long schedulerPollMs = 15000L;
     private long scheduleGraceWindowSeconds = 300L;
     private boolean top50AutoSyncEnabled = true;

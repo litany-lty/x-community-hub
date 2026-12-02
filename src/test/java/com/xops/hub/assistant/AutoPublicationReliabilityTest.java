@@ -1252,7 +1252,7 @@ class AutoPublicationReliabilityTest {
 
     @ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void quietHoursAreEnforcedInsideTheHttpQueueAndImmediatelyBeforeTheRequest(boolean crossAtPermit) throws Exception {
-        clock.now = Instant.parse("2026-11-27T03:59:59.500Z");
+        clock.now = Instant.parse("2026-11-27T02:59:59.500Z"); // 10:59:59.500 Beijing
         put("material", TARGET, object().put("authorId", "7").put("username", "source").put("kind", "POST")
                 .put("text", "A sufficiently long post from the monitored source.").put("publishedAt", clock.millis() - 5000L));
         var props = new XOpsProperties();
@@ -1500,7 +1500,7 @@ class AutoPublicationReliabilityTest {
     }
 
     @Test void automaticRetryDefersQuietHoursWithoutUsingItsBudget() throws Exception {
-        clock.now = Instant.parse("2026-11-27T03:55:00Z"); // 11:55 Beijing
+        clock.now = Instant.parse("2026-11-27T02:55:00Z"); // 10:55 Beijing
         failed(AutoPublishMode.REPOST);
         when(publisher.createTweet("local-token", "Prepared body", List.of(), TARGET))
                 .thenThrow(new XPublishClient.XPublishException(429, "Definitive rejection", false)).thenReturn("9004");
@@ -1512,7 +1512,7 @@ class AutoPublicationReliabilityTest {
         var pending = gate.getRetrySnapshot("auto-repost:" + TARGET);
         assertEquals(0, pending.retryCount());
         assertEquals(PaidCapabilityGate.RetryState.PENDING, pending.state());
-        assertEquals(Instant.parse("2026-11-27T16:00:05Z").toEpochMilli(), pending.nextRetryAtEpochMs());
+        assertEquals(Instant.parse("2026-11-27T17:00:05Z").toEpochMilli(), pending.nextRetryAtEpochMs());
         clock.now = Instant.ofEpochMilli(pending.nextRetryAtEpochMs());
         gate.runDueRetries();
         assertEquals("PUBLISHED", get("auto_repost", TARGET).path("status").asText());

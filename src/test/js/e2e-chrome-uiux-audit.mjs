@@ -883,6 +883,10 @@ async function main() {
         const schedAudit = await page.eval(`
             function $(id) { return document.getElementById(id); }
             $("clearScheduleDraftBtn").click();
+            // Keep the text-risk check outside the demo account's recent posting window.
+            const draftTime = document.querySelector('#scheduleDraftItemsList [data-draft-time="0"]');
+            draftTime.valueAsNumber += 2 * 24 * 60 * 60_000;
+            draftTime.dispatchEvent(new Event("change", { bubbles: true }));
             const ta0 = document.querySelector('#scheduleDraftItemsList [data-draft-textarea="0"]');
             ta0.value = "@leading_user 测试开头@风险提示标签";
             ta0.dispatchEvent(new Event("input", { bubbles: true }));
