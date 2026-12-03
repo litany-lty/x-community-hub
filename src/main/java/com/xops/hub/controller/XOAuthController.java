@@ -8,6 +8,7 @@ import com.xops.hub.model.AnalyticsReportModels.AuthenticatedXUser;
 import com.xops.hub.service.CommunityHubService;
 import com.xops.hub.service.XOAuthService;
 import com.xops.hub.store.XOAuthSessionStore;
+import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpSession;
@@ -25,11 +26,21 @@ import org.springframework.web.bind.annotation.RestController;
 import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 @RestController
 @RequestMapping("/api/auth/x")
@@ -42,6 +53,46 @@ public class XOAuthController {
     public static final String SESSION_COOKIE_TOUCHED_AT = "XOPS_COOKIE_TOUCHED_AT";
     private static final int SESSION_MAX_AGE_SECONDS = (int) XOAuthSessionStore.MAX_SESSION_LIFETIME_SECONDS;
     private static final int PRE_AUTH_SESSION_MAX_AGE_SECONDS = 600;
+    private static final long CALLBACK_REPLAY_TTL_MS = 60_000L;
+    private static final long CALLBACK_WAIT_TIMEOUT_SECONDS = 20L;
+    private static final int MAX_CALLBACK_FLIGHTS = 2048;
+
+    private record FlightOutcome(
+            boolean success,
+            AuthenticatedXUser user,
+            HttpSession promotedSession,
+            String promotedSessionId,
+            String redirectUrl,
+            String errorMessage,
+            boolean keepLoggedInOnError
+    ) {
+        static FlightOutcome ok(AuthenticatedXUser user, HttpSession promotedSession,
+                                String promotedSessionId, String redirectUrl) {
+            return new FlightOutcome(true, user, promotedSession, promotedSessionId, redirectUrl, null, false);
+        }
+
+        static FlightOutcome fail(String errorMessage, boolean keepLoggedInOnError) {
+            return new FlightOutcome(false, null, null, null, null, errorMessage, keepLoggedInOnError);
+        }
+    }
+
+    private static final class CallbackFlight {
+        final String codeHash;
+        final Set<String> authorizedSessionIds = ConcurrentHashMap.newKeySet();
+        final CompletableFuture<FlightOutcome> outcome = new CompletableFuture<>();
+        final long expiresAtMs;
+        volatile boolean revoked;
+
+        CallbackFlight(String codeHash, String initialSessionId, long expiresAtMs) {
+            this.codeHash = codeHash;
+            if (initialSessionId != null && !initialSessionId.isBlank()) {
+                this.authorizedSessionIds.add(initialSessionId);
+            }
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
+
+    private final ConcurrentHashMap<String, CallbackFlight> callbackFlights = new ConcurrentHashMap<>();
 
     private final XOpsProperties properties;
     private final XOAuthService oauthService;
@@ -138,6 +189,9 @@ public class XOAuthController {
     @GetMapping("/login")
     public void login(HttpServletRequest request, HttpServletResponse response) throws IOException {
         response.setHeader("Cache-Control", "no-store");
+        if (rejectIfPrefetchOrPreview(request, response)) {
+            return;
+        }
         String canonicalLocalhost = loopbackLocalhostRedirectIfNeeded(request);
         if (canonicalLocalhost != null) {
             response.sendRedirect(canonicalLocalhost);
@@ -167,6 +221,9 @@ public class XOAuthController {
     @GetMapping("/authorize-publish")
     public void authorizePublish(HttpServletRequest request, HttpServletResponse response) throws IOException {
         response.setHeader("Cache-Control", "no-store");
+        if (rejectIfPrefetchOrPreview(request, response)) {
+            return;
+        }
         String canonicalLocalhost = loopbackLocalhostRedirectIfNeeded(request);
         if (canonicalLocalhost != null) {
             response.sendRedirect(canonicalLocalhost);
@@ -220,6 +277,9 @@ public class XOAuthController {
             HttpServletResponse response
     ) throws IOException {
         response.setHeader("Cache-Control", "no-store");
+        if (rejectIfPrefetchOrPreview(request, response)) {
+            return;
+        }
         HttpSession existingSession = request.getSession(false);
         boolean publishFlow = consumeStateFromList(existingSession, SESSION_PUBLISH_OAUTH_STATES, state);
         boolean keepLoggedInOnError = publishFlow
@@ -240,9 +300,20 @@ public class XOAuthController {
             }
             return;
         }
+
+        CallbackFlight leaderFlight = null;
         try {
             if (!consumeOAuthStateFromSession(existingSession, state)) {
+                CallbackFlight inFlightOrRecent = findAuthorizedFlight(
+                        state, code, extractPresentedSessionIds(request, existingSession));
+                if (inFlightOrRecent != null) {
+                    replayOrAwaitFlight(inFlightOrRecent, request, response, keepLoggedInOnError);
+                    return;
+                }
                 throw new IllegalArgumentException("登录会话状态不匹配或跨浏览器发起，请从本页重新点击「使用 X 账号授权登录」");
+            }
+            if (code != null && !code.isBlank() && existingSession != null) {
+                leaderFlight = registerCallbackFlight(state, code, existingSession.getId());
             }
             XOAuthService.CallbackResult cb = oauthService.handleCallbackResult(code, state);
             AuthenticatedXUser user = cb.user();
@@ -251,35 +322,92 @@ public class XOAuthController {
             if (session == null) {
                 throw new IllegalStateException("登录会话已失效，请重新登录");
             }
-            promoteAuthenticatedSession(request, response, session, user);
+            String promotedSessionId = promoteAuthenticatedSession(request, response, session, user, leaderFlight);
             if (assistantStore != null) assistantStore.observeOAuthOwner(user);
-            if (cb.purpose() == XOAuthService.AuthPurpose.PUBLISH || publishFlow) {
+            boolean publishRedirect = cb.purpose() == XOAuthService.AuthPurpose.PUBLISH || publishFlow;
+            String redirectUrl = publishRedirect ? "/?auth=publish_ok&tab=schedule" : "/?auth=ok";
+            if (leaderFlight != null) {
+                leaderFlight.outcome.complete(FlightOutcome.ok(user, session, promotedSessionId, redirectUrl));
+            }
+            if (publishRedirect) {
                 log.info("X OAuth 2.0 publish step-up authorization succeeded for @{}", user.username());
-                response.sendRedirect("/?auth=publish_ok&tab=schedule");
             } else {
                 log.info("X OAuth 2.0 login succeeded for @{}", user.username());
-                response.sendRedirect("/?auth=ok");
             }
+            response.sendRedirect(redirectUrl);
         } catch (Exception ex) {
-            String err = (ex.getMessage() != null && !ex.getMessage().isBlank()) ? ex.getMessage() : "X 授权回调校验失败";
-            log.warn("X OAuth 2.0 callback failed: {}", err);
-            String msg = URLEncoder.encode(err, StandardCharsets.UTF_8);
-            if (keepLoggedInOnError) {
-                response.sendRedirect("/?tab=schedule&publish_auth_error=" + msg);
-            } else {
-                response.sendRedirect("/?auth_error=" + msg);
+            if (leaderFlight != null && leaderFlight.outcome.isDone()) {
+                return;
             }
+            String err = (ex.getMessage() != null && !ex.getMessage().isBlank()) ? ex.getMessage() : "X 授权回调校验失败";
+            if (leaderFlight != null) {
+                callbackFlights.remove(state, leaderFlight);
+                leaderFlight.outcome.complete(FlightOutcome.fail(err, keepLoggedInOnError));
+            }
+            log.warn("X OAuth 2.0 callback failed: {}", err);
+            redirectCallbackError(response, err, keepLoggedInOnError);
         }
     }
 
-    private void promoteAuthenticatedSession(HttpServletRequest request, HttpServletResponse response,
-                                             HttpSession session, AuthenticatedXUser user) {
+    private void replayOrAwaitFlight(
+            CallbackFlight flight,
+            HttpServletRequest request,
+            HttpServletResponse response,
+            boolean fallbackKeepLoggedIn
+    ) throws IOException {
+        FlightOutcome outcome;
+        try {
+            outcome = flight.outcome.get(CALLBACK_WAIT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("等待授权回调确认被中断，请重试", ex);
+        } catch (TimeoutException ex) {
+            throw new IllegalStateException("等待 X 授权回调确认超时，请重试", ex);
+        } catch (ExecutionException ex) {
+            Throwable cause = ex.getCause();
+            String err = (cause != null && cause.getMessage() != null && !cause.getMessage().isBlank())
+                    ? cause.getMessage()
+                    : "X 授权回调校验失败";
+            throw new IllegalStateException(err, ex);
+        }
+        if (outcome.success()) {
+            if (flight.revoked || !isPromotedSessionStillValid(outcome)) {
+                throw new IllegalStateException("登录会话已失效，请重新登录");
+            }
+            writeSessionCookie(request, response, outcome.promotedSessionId(), SESSION_MAX_AGE_SECONDS);
+            log.info("X OAuth 2.0 duplicate callback coalesced for @{}", outcome.user().username());
+            response.sendRedirect(outcome.redirectUrl());
+            return;
+        }
+        String err = (outcome.errorMessage() != null && !outcome.errorMessage().isBlank())
+                ? outcome.errorMessage()
+                : "X 授权回调校验失败";
+        log.warn("X OAuth 2.0 callback failed: {}", err);
+        redirectCallbackError(response, err, outcome.keepLoggedInOnError() || fallbackKeepLoggedIn);
+    }
+
+    private static void redirectCallbackError(
+            HttpServletResponse response,
+            String err,
+            boolean keepLoggedInOnError
+    ) throws IOException {
+        String msg = URLEncoder.encode(err, StandardCharsets.UTF_8);
+        if (keepLoggedInOnError) {
+            response.sendRedirect("/?tab=schedule&publish_auth_error=" + msg);
+        } else {
+            response.sendRedirect("/?auth_error=" + msg);
+        }
+    }
+
+    private String promoteAuthenticatedSession(HttpServletRequest request, HttpServletResponse response,
+                                               HttpSession session, AuthenticatedXUser user,
+                                               CallbackFlight flight) {
         // The same monitor protects logout and serializes concurrent credential rotations.
         // Upstream OAuth requests run before this lock; only the local identity commit is serialized.
         synchronized (session) {
             String promotingSessionId = null;
             try {
-                if (request.getSession(false) == null) {
+                if (request.getSession(false) == null || (flight != null && flight.revoked)) {
                     throw new IllegalStateException("登录会话已失效，请重新登录");
                 }
                 boolean hadLoggedInUser = session.getAttribute(SESSION_AUTH_USER) != null;
@@ -300,7 +428,11 @@ public class XOAuthController {
                 session.setMaxInactiveInterval(XOAuthSessionStore.MAX_IN_MEMORY_IDLE_SECONDS);
                 session.setAttribute(SESSION_COOKIE_TOUCHED_AT, nowSec);
                 session.setAttribute(SESSION_AUTH_USER, user);
+                if (flight != null) {
+                    flight.authorizedSessionIds.add(promotingSessionId);
+                }
                 writeSessionCookie(request, response, promotingSessionId, SESSION_MAX_AGE_SECONDS);
+                return promotingSessionId;
             } catch (RuntimeException ex) {
                 // Keep partial-write cleanup under this monitor so it cannot revoke a later callback.
                 if (sessionStore != null && promotingSessionId != null) {
@@ -319,6 +451,152 @@ public class XOAuthController {
                 writeSessionCookie(request, response, "", 0L);
                 throw ex;
             }
+        }
+    }
+
+    private CallbackFlight registerCallbackFlight(String state, String code, String initialSessionId) {
+        long nowMs = System.currentTimeMillis();
+        pruneExpiredCallbackFlights(nowMs);
+        CallbackFlight flight = new CallbackFlight(sha256Hex(code), initialSessionId, nowMs + CALLBACK_REPLAY_TTL_MS);
+        if (callbackFlights.size() < MAX_CALLBACK_FLIGHTS) {
+            callbackFlights.put(state, flight);
+        }
+        return flight;
+    }
+
+    private CallbackFlight findAuthorizedFlight(String state, String code, Set<String> callerSessionIds) {
+        if (state == null || state.isBlank() || code == null || code.isBlank()
+                || callerSessionIds == null || callerSessionIds.isEmpty()) {
+            return null;
+        }
+        long nowMs = System.currentTimeMillis();
+        CallbackFlight flight = callbackFlights.get(state);
+        if (flight == null) {
+            return null;
+        }
+        if (flight.revoked || nowMs >= flight.expiresAtMs) {
+            callbackFlights.remove(state, flight);
+            return null;
+        }
+        if (!flight.codeHash.equals(sha256Hex(code))) {
+            return null;
+        }
+        for (String callerId : callerSessionIds) {
+            if (flight.authorizedSessionIds.contains(callerId)) {
+                return flight;
+            }
+        }
+        return null;
+    }
+
+    private boolean isPromotedSessionStillValid(FlightOutcome outcome) {
+        if (outcome == null || !outcome.success()
+                || outcome.promotedSessionId() == null || outcome.promotedSessionId().isBlank()) {
+            return false;
+        }
+        HttpSession promoted = outcome.promotedSession();
+        if (promoted != null) {
+            try {
+                Object authUser = promoted.getAttribute(SESSION_AUTH_USER);
+                if (!(authUser instanceof AuthenticatedXUser u)
+                        || outcome.user() == null
+                        || !Objects.equals(u.id(), outcome.user().id())) {
+                    return false;
+                }
+            } catch (IllegalStateException ex) {
+                return false;
+            }
+        }
+        if (sessionStore != null && sessionStore.isPersistenceEnabled()) {
+            return sessionStore.loadValid(outcome.promotedSessionId(), Instant.now().getEpochSecond()) != null;
+        }
+        return true;
+    }
+
+    private void pruneExpiredCallbackFlights(long nowMs) {
+        if (callbackFlights.isEmpty()) {
+            return;
+        }
+        callbackFlights.entrySet().removeIf(e -> e.getValue().revoked || nowMs >= e.getValue().expiresAtMs);
+    }
+
+    private void revokeCallbackFlights(Set<String> sessionIds) {
+        if (sessionIds == null || sessionIds.isEmpty() || callbackFlights.isEmpty()) {
+            return;
+        }
+        callbackFlights.entrySet().removeIf(entry -> {
+            CallbackFlight flight = entry.getValue();
+            for (String id : sessionIds) {
+                if (id != null && !id.isBlank() && flight.authorizedSessionIds.contains(id)) {
+                    flight.revoked = true;
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+
+    private static Set<String> extractPresentedSessionIds(HttpServletRequest request, HttpSession existingSession) {
+        Set<String> ids = new HashSet<>();
+        if (existingSession != null) {
+            try {
+                String sessionId = existingSession.getId();
+                if (sessionId != null && !sessionId.isBlank()) {
+                    ids.add(sessionId.trim());
+                }
+            } catch (IllegalStateException ignored) {
+            }
+        }
+        if (request == null || request.isRequestedSessionIdFromURL()) {
+            return ids;
+        }
+        Cookie[] cookies = request.getCookies();
+        if (cookies != null) {
+            for (Cookie cookie : cookies) {
+                if ("JSESSIONID".equals(cookie.getName()) && cookie.getValue() != null) {
+                    String trimmed = cookie.getValue().trim();
+                    if (!trimmed.isEmpty() && trimmed.length() <= 128) {
+                        ids.add(trimmed);
+                    }
+                }
+            }
+        }
+        String requested = request.getRequestedSessionId();
+        if (requested != null && !requested.isBlank() && requested.length() <= 128) {
+            ids.add(requested.trim());
+        }
+        return ids;
+    }
+
+    private static boolean rejectIfPrefetchOrPreview(HttpServletRequest request, HttpServletResponse response) {
+        if (request == null) {
+            return false;
+        }
+        for (String headerName : List.of("Sec-Purpose", "Purpose", "X-Purpose", "X-Moz")) {
+            String value = request.getHeader(headerName);
+            if (value != null) {
+                String lower = value.toLowerCase(Locale.ROOT);
+                if (lower.contains("prefetch") || lower.contains("preview") || lower.contains("prerender")) {
+                    response.setStatus(HttpServletResponse.SC_NO_CONTENT);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String sha256Hex(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+                sb.append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (Exception ex) {
+            throw new IllegalStateException("SHA-256 unavailable", ex);
         }
     }
 
@@ -374,20 +652,27 @@ public class XOAuthController {
     public Map<String, Object> logout(HttpServletRequest request, HttpServletResponse response) {
         RequestSecuritySupport.verifySameOriginForMutation(request);
         HttpSession session = request.getSession(false);
+        Set<String> idsToRevoke = extractPresentedSessionIds(request, session);
         if (session != null) {
             synchronized (session) {
+                String currentId = session.getId();
+                idsToRevoke.add(currentId);
                 // Capture the current ID after any in-flight callback finishes rotating this session.
                 if (sessionStore != null) {
-                    sessionStore.revokeSession(request.getRequestedSessionId(), session.getId());
+                    sessionStore.revokeSession(request.getRequestedSessionId(), currentId);
                 }
+                revokeCallbackFlights(idsToRevoke);
                 try {
                     session.invalidate();
                 } catch (IllegalStateException ignored) {
                     // Another logout already invalidated the same session.
                 }
             }
-        } else if (sessionStore != null) {
-            sessionStore.revokeSession(request.getRequestedSessionId());
+        } else {
+            if (sessionStore != null) {
+                sessionStore.revokeSession(request.getRequestedSessionId());
+            }
+            revokeCallbackFlights(idsToRevoke);
         }
         if (response != null) {
             writeSessionCookie(request, response, "", 0L);

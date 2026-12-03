@@ -351,6 +351,135 @@ class OAuthCallbackLifecycleTest {
         }
     }
 
+    @Test
+    void duplicateInFlightCallbackFromSameBrowserSessionCoalescesUpstreamAndAuthenticatesBothResponses() throws Exception {
+        var properties = properties();
+        var pending = new MockHttpSession();
+        String anonymousId = pending.getId();
+        var store = new XOAuthSessionStore(properties, new ObjectMapper());
+        CountDownLatch upstreamEntered = new CountDownLatch(1);
+        CountDownLatch releaseUpstream = new CountDownLatch(1);
+        AtomicInteger upstreamCalls = new AtomicInteger();
+        var oauth = mock(XOAuthService.class);
+        when(oauth.handleCallbackResult("dup-code", "dup-state")).thenAnswer(invocation -> {
+            upstreamCalls.incrementAndGet();
+            upstreamEntered.countDown();
+            await(releaseUpstream);
+            return result(XOAuthService.AuthPurpose.LOGIN);
+        });
+        var controller = new XOAuthController(properties, oauth, store);
+        pending.setAttribute(XOAuthController.SESSION_OAUTH_STATES, List.of("dup-state"));
+
+        var stream1 = new MockHttpServletRequest("GET", "/api/auth/x/callback");
+        stream1.setSession(pending);
+        stream1.setCookies(new Cookie("JSESSIONID", anonymousId));
+        stream1.setRequestedSessionId(anonymousId);
+
+        var stream2 = new MockHttpServletRequest("GET", "/api/auth/x/callback");
+        stream2.setSession(pending);
+        stream2.setCookies(new Cookie("JSESSIONID", anonymousId));
+        stream2.setRequestedSessionId(anonymousId);
+
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var first = pool.submit(() -> invokeCallback(controller, stream1, "dup-code", "dup-state"));
+            await(upstreamEntered);
+            var second = pool.submit(() -> invokeCallback(controller, stream2, "dup-code", "dup-state"));
+            assertThrows(TimeoutException.class, () -> second.get(150, TimeUnit.MILLISECONDS),
+                    "duplicate callback from the same session must wait for in-flight token exchange rather than fail immediately");
+            releaseUpstream.countDown();
+
+            var res1 = first.get(5, TimeUnit.SECONDS).response();
+            var res2 = second.get(5, TimeUnit.SECONDS).response();
+            assertEquals(1, upstreamCalls.get(), "single-use OAuth authorization code must only be exchanged once");
+            assertEquals("/?auth=ok", res1.getRedirectedUrl());
+            assertEquals("/?auth=ok", res2.getRedirectedUrl());
+            String promotedId = pending.getId();
+            assertNotEquals(anonymousId, promotedId);
+            assertTrue(res1.getHeader("Set-Cookie").contains("JSESSIONID=" + promotedId));
+            assertTrue(res2.getHeader("Set-Cookie").contains("JSESSIONID=" + promotedId));
+
+            // Cross-browser replay without the originating session cookie must still be rejected.
+            var attackerReq = new MockHttpServletRequest("GET", "/api/auth/x/callback");
+            var attackerRes = invokeCallback(controller, attackerReq, "dup-code", "dup-state").response();
+            assertTrue(attackerRes.getRedirectedUrl().startsWith("/?auth_error="));
+            assertNull(attackerRes.getHeader("Set-Cookie"));
+        } finally {
+            releaseUpstream.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void retriedCallbackCarryingPreRotationCookieReplaysPromotedSessionUntilLogout() throws Exception {
+        var properties = properties();
+        var pending = new MockHttpSession();
+        String preLoginCookieId = pending.getId();
+        var store = new XOAuthSessionStore(properties, new ObjectMapper());
+        var oauth = oauth(XOAuthService.AuthPurpose.LOGIN);
+        var controller = new XOAuthController(properties, oauth, store);
+
+        pending.setAttribute(XOAuthController.SESSION_OAUTH_STATES, List.of("retry-state"));
+        var stream1 = new MockHttpServletRequest("GET", "/api/auth/x/callback");
+        stream1.setSession(pending);
+        stream1.setCookies(new Cookie("JSESSIONID", preLoginCookieId));
+        var first = invokeCallback(controller, stream1, "retry-code", "retry-state").response();
+        assertEquals("/?auth=ok", first.getRedirectedUrl());
+        String promotedId = pending.getId();
+        assertNotEquals(preLoginCookieId, promotedId);
+
+        // Simulate client/proxy retry arriving after changeSessionId() removed preLoginCookieId from Tomcat's session manager.
+        var retryReq = new MockHttpServletRequest("GET", "/api/auth/x/callback");
+        retryReq.setCookies(new Cookie("JSESSIONID", preLoginCookieId));
+        retryReq.setRequestedSessionId(preLoginCookieId);
+        var retried = invokeCallback(controller, retryReq, "retry-code", "retry-state").response();
+        assertEquals("/?auth=ok", retried.getRedirectedUrl());
+        assertTrue(retried.getHeader("Set-Cookie").contains("JSESSIONID=" + promotedId));
+        verify(oauth, times(1)).handleCallbackResult("retry-code", "retry-state");
+
+        // Different authorization code must never replay the session.
+        var wrongCodeReq = new MockHttpServletRequest("GET", "/api/auth/x/callback");
+        wrongCodeReq.setCookies(new Cookie("JSESSIONID", preLoginCookieId));
+        var wrongCodeRes = invokeCallback(controller, wrongCodeReq, "other-code", "retry-state").response();
+        assertTrue(wrongCodeRes.getRedirectedUrl().startsWith("/?auth_error="));
+
+        // Logout must immediately revoke replayability.
+        var logoutReq = new MockHttpServletRequest("POST", "/api/auth/x/logout");
+        logoutReq.setSession(pending);
+        logoutReq.setRequestedSessionId(promotedId);
+        controller.logout(logoutReq, new MockHttpServletResponse());
+
+        var afterLogoutReq = new MockHttpServletRequest("GET", "/api/auth/x/callback");
+        afterLogoutReq.setCookies(new Cookie("JSESSIONID", preLoginCookieId));
+        var afterLogoutRes = invokeCallback(controller, afterLogoutReq, "retry-code", "retry-state").response();
+        assertTrue(afterLogoutRes.getRedirectedUrl().startsWith("/?auth_error="));
+        assertNull(afterLogoutRes.getHeader("Set-Cookie"));
+    }
+
+    @Test
+    void prefetchRequestDoesNotConsumePendingCallbackState() throws Exception {
+        var properties = properties();
+        var pending = new MockHttpSession();
+        var store = new XOAuthSessionStore(properties, new ObjectMapper());
+        var oauth = oauth(XOAuthService.AuthPurpose.LOGIN);
+        var controller = new XOAuthController(properties, oauth, store);
+        pending.setAttribute(XOAuthController.SESSION_OAUTH_STATES, List.of("prefetch-state"));
+
+        var prefetchReq = new MockHttpServletRequest("GET", "/api/auth/x/callback");
+        prefetchReq.setSession(pending);
+        prefetchReq.addHeader("Sec-Purpose", "prefetch");
+        var prefetchRes = invokeCallback(controller, prefetchReq, "prefetch-code", "prefetch-state").response();
+        assertEquals(204, prefetchRes.getStatus());
+        verify(oauth, never()).handleCallbackResult(anyString(), anyString());
+
+        var realReq = new MockHttpServletRequest("GET", "/api/auth/x/callback");
+        realReq.setSession(pending);
+        var realRes = invokeCallback(controller, realReq, "prefetch-code", "prefetch-state").response();
+        assertEquals("/?auth=ok", realRes.getRedirectedUrl());
+        verify(oauth, times(1)).handleCallbackResult("prefetch-code", "prefetch-state");
+    }
+
     private static void await(CountDownLatch latch) {
         try {
             assertTrue(latch.await(5, TimeUnit.SECONDS), "controlled interleaving did not reach its checkpoint");
