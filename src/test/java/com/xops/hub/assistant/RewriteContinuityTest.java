@@ -296,20 +296,18 @@ class RewriteContinuityTest {
         verifyNoInteractions(model);
     }
 
-    @Test void automaticResumeCrossingBeijingMidnightKeepsFinalForExplicitRetry() throws Exception {
+    @ParameterizedTest @ValueSource(strings = {"SKIPPED_COOLDOWN", "SKIPPED_QUIET_HOURS", "SKIPPED_LIMIT"})
+    void missedRewriteWindowKeepsTheFinalForExplicitRetry(String status) throws Exception {
         var original = sourcePost(0, 30_000);
         cache(original);
-        save("auto_rewrite", MATERIAL, finalRecord("SKIPPED_COOLDOWN")
+        save("auto_rewrite", MATERIAL, finalRecord(status)
                 .put("rewriteSourceFingerprint", AutoRepostService.rewriteSourceFingerprint(original)));
-        when(oauth.getValidWriteAccessToken(OWNER, false)).thenAnswer(call -> {
-            clock.now = Instant.parse("2026-11-27T16:00:00Z");
-            return "local-only";
-        });
         assertEquals("", service.processAuthorRewriteOnce(source(), OWNER, "owner"));
-        assertEquals("FAILED", record().path("status").asText());
+        assertEquals(status, record().path("status").asText());
         assertEquals(FINAL, record().path("rewrittenText").asText());
         assertFalse(record().path("rewriteSourceNeedsReview").asBoolean());
-        verifyNoInteractions(publisher, model);
+        verifyNoInteractions(publisher, model, oauth);
+        clock.now = Instant.parse("2026-11-27T16:00:00Z");
         service.retry(MATERIAL, REWRITE);
         waitForRetry();
         verify(publisher).createTweet("local-only", FINAL, List.of(), null);

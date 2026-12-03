@@ -249,6 +249,27 @@ class ScheduledRequestStabilityTest {
     }
 
     @Test
+    void restartingInsideTheGraceWindowDoesNotPublishMissedJobs() {
+        long due = clock.millis() + 60_000;
+        service.createScheduledTweet("1001", "alice", "missed once", due, "missed", List.of());
+        service.createScheduledTweet("1001", "alice", "next scheduled", due + 3_600_000, "next", List.of());
+        clock.advance(61_000);
+        var oauth = mock(XOAuthService.class);
+        when(oauth.getTokenCapability("1001")).thenReturn(new XOAuthService.TokenCapability(true, true, true));
+        when(oauth.getValidWriteAccessToken("1001", false)).thenReturn("synthetic-access-token");
+        var restarted = new ScheduledTweetService(properties, mapper, oauth, publisher, clock);
+        try {
+            restarted.processDueJobsForAccount("1001");
+            assertEquals(ScheduledTweetStatus.OVERDUE_CONFIRM_REQUIRED, restarted.listJobs("1001", "alice").items().stream()
+                    .filter(job -> "missed once".equals(job.text())).findFirst().orElseThrow().status());
+            verifyNoInteractions(publisher);
+            clock.advance(3_599_000);
+            restarted.processDueJobsForAccount("1001");
+            verify(publisher).createTweet("synthetic-access-token", "next scheduled", List.of());
+        } finally { restarted.shutdown(); }
+    }
+
+    @Test
     void dispatchStillPublishesAtExactGraceBoundary() {
         properties.setScheduleGraceWindowSeconds(10);
         service.createScheduledTweet("1001", "alice", "on boundary", clock.millis() + 20_000,
@@ -375,9 +396,43 @@ class ScheduledRequestStabilityTest {
         var oldMoved = recovered.stream().filter(j -> j.id().equals(moved.id())).findFirst().orElseThrow();
         assertTrue(oldMoved.uncertainDelivery());
         assertEquals(ScheduledTweetStatus.OVERDUE_CONFIRM_REQUIRED, oldMoved.status());
-        assertEquals(ScheduledTweetStatus.SCHEDULED, recovered.stream()
+        assertEquals(ScheduledTweetStatus.FAILED, recovered.stream()
                 .filter(j -> j.id().equals(safeRetry.id())).findFirst().orElseThrow().status());
         assertEquals(recovered, service.listJobs(AuthorIdentity.ARCHIVE_ACCOUNT_ID, "elidlicom").items());
+    }
+
+    @Test
+    void currentQueueDropsHistoricAutomaticRetriesAndHonorsAnExplicitReschedule() throws Exception {
+        String account = AuthorIdentity.ARCHIVE_ACCOUNT_ID;
+        long due = clock.millis() + 60_000;
+        var stopped = service.createScheduledTweet(account, "elidlicom", "old retry", due, "auto", List.of());
+        var manual = service.createScheduledTweet(account, "elidlicom", "manual reschedule", due, "manual", List.of());
+        service.createScheduledTweet(account, "elidlicom", "first attempt", due, "new", List.of());
+        Path file = tempDir.resolve("users/by-id/" + account + "/scheduled_tweets_v1.json");
+        var persisted = mapper.readTree(file.toFile());
+        assertEquals(3, persisted.path("version").asInt());
+        for (var record : persisted.path("jobs")) {
+            if (!"new".equals(record.path("clientRequestId").asText())) {
+                ((com.fasterxml.jackson.databind.node.ObjectNode) record).put("attemptCount", 1)
+                        .put("lastError", "X 返回限流，10 分钟后自动重试");
+            }
+        }
+        mapper.writeValue(file.toFile(), persisted);
+        var failed = service.listJobs(account, "elidlicom").items().stream()
+                .filter(j -> stopped.id().equals(j.id())).findFirst().orElseThrow();
+        assertEquals(ScheduledTweetStatus.FAILED, failed.status());
+        assertTrue(failed.lastError().contains("限流"));
+        assertEquals(ScheduledTweetStatus.SCHEDULED, service.rescheduleJob(account, "elidlicom", manual.id(),
+                due + 60_000, "manual reschedule").status());
+        clock.advance(60_000);
+        service.processDueJobsForAccount(account);
+        clock.advance(60_000);
+        service.processDueJobsForAccount(account);
+        assertEquals(failed, service.listJobs(account, "elidlicom").items().stream()
+                .filter(j -> stopped.id().equals(j.id())).findFirst().orElseThrow());
+        verify(publisher, never()).createTweet(anyString(), eq("old retry"), anyList());
+        verify(publisher).createTweet("synthetic-access-token", "manual reschedule", List.of());
+        verify(publisher).createTweet("synthetic-access-token", "first attempt", List.of());
     }
 
     @Test
@@ -433,7 +488,7 @@ class ScheduledRequestStabilityTest {
     }
 
     @Test
-    void tweetWaitingInTheSharedPoolHasNoDispatchMarkerAndCanRetryAfterAdmissionTimeout() throws Exception {
+    void tweetWaitingInTheSharedPoolStopsAfterAdmissionTimeoutWithoutDispatching() throws Exception {
         properties.setApiPoolCoreSize(1);
         properties.setApiPoolMaxSize(1);
         properties.setApiPoolQueueCapacity(1);
@@ -459,10 +514,14 @@ class ScheduledRequestStabilityTest {
             assertEquals(ScheduledTweetStatus.SENDING, waiting.status());
             assertFalse(waiting.postRequestDispatched());
             dispatch.get(4, TimeUnit.SECONDS);
-            var retry = actual.listJobs("1001", "elidlicom").items().get(0);
-            assertEquals(ScheduledTweetStatus.SCHEDULED, retry.status());
-            assertFalse(retry.uncertainDelivery());
-            assertEquals(clock.millis() + 600_000, retry.scheduledAtEpochMs());
+            var failed = actual.listJobs("1001", "elidlicom").items().get(0);
+            assertEquals(ScheduledTweetStatus.FAILED, failed.status());
+            assertFalse(failed.uncertainDelivery());
+            assertFalse(failed.postRequestDispatched());
+            release.countDown();
+            clock.advance(600_000);
+            actual.processDueJobsForAccount("1001");
+            assertEquals(failed, actual.listJobs("1001", "elidlicom").items().get(0));
             assertEquals(1L, pool.snapshotMetrics().get("queueTimedOutTasks"));
         } finally {
             release.countDown();

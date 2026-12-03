@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockHttpSession;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -54,7 +55,6 @@ class AutoPublicationReliabilityTest {
     private final XOAuthService auth = mock(XOAuthService.class);
     private final XPublishClient publisher = mock(XPublishClient.class);
     private final PiAgentViralJudge judge = mock(PiAgentViralJudge.class);
-    private final PaidCapabilityGate gate = new PaidCapabilityGate(clock);
     private ReceiptFaultStore store;
     private AutoRepostService service;
     private ExecutorService worker;
@@ -90,7 +90,7 @@ class AutoPublicationReliabilityTest {
         var collector = mock(SourceCollector.class);
         when(collector.fetchTweetMaterialById(TARGET)).thenReturn(object().put("id", TARGET).put("authorId", "7").put("username", "source"));
         service = new AutoRepostService(store, collector, judge, auth, publisher, clock);
-        ReflectionTestUtils.setField(service, "paidGate", gate);
+
         worker = (ExecutorService) ReflectionTestUtils.getField(service, "executor");
     }
 
@@ -299,7 +299,7 @@ class AutoPublicationReliabilityTest {
     }
 
     @ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void aNegativeJudgmentCannotDiscardACorrectionMadeDuringEvaluation(boolean batch) {
+    void aNegativeJudgmentCannotDiscardACorrectionMadeDuringEvaluation(boolean batch) throws Exception {
         var original = sourcePost(TARGET, "7", "source", clock.millis() - 60_000);
         put("material", TARGET, original);
         var corrected = original.deepCopy().put("text", "Correction: the major model has shipped worldwide.");
@@ -330,6 +330,10 @@ class AutoPublicationReliabilityTest {
         }).when(judge).evaluate(any());
         when(publisher.createTweet(anyString(), anyString(), anyList(), eq(TARGET))).thenReturn("90901");
         service.processAuthorBatch(get("source", "7"), List.of(corrected));
+        assertEquals("JUDGE_FAILED", get("auto_repost", TARGET).path("status").asText());
+        verifyNoInteractions(publisher);
+        service.retry(TARGET, AutoPublishMode.REPOST);
+        finish();
         assertEquals("PUBLISHED", get("auto_repost", TARGET).path("status").asText());
         verify(publisher).createTweet("local-token", "It shipped.", List.of(), TARGET);
     }
@@ -430,10 +434,68 @@ class AutoPublicationReliabilityTest {
     }
 
     private TwitterApiIoProvider.TextPost listenerPost(String text, Instant published) {
-        return new TwitterApiIoProvider.TextPost("7777", "777", "followtest", published,
+        return listenerPost("7777", text, published);
+    }
+
+    private TwitterApiIoProvider.TextPost listenerPost(String id, String text, Instant published) {
+        return new TwitterApiIoProvider.TextPost(id, "777", "followtest", published,
                 com.xops.hub.model.RawSnapshotModels.TweetKind.POST, text, "", "", "", "", "", "", "", "",
                 text, "FULL", "NOT_PRESENT", "NOT_PRESENT", "TEXT_ONLY", false,
-                "https://x.com/followtest/status/7777", "7777", false, false, "ROW_ID_VERIFIED", 100L, 10L, 1L, 1L, 0L);
+                "https://x.com/followtest/status/" + id, id, false, false, "ROW_ID_VERIFIED", 100L, 10L, 1L, 1L, 0L);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void recoveredCollectionArchivesOutagePostsAndOnlyPublishesNewOnes(boolean pausedByBudget) {
+        var provider = mock(TwitterApiIoProvider.class);
+        var author = new XUserSummary("777", "followtest", "Author", "", "", true, 100, 10, 20, "");
+        when(provider.resolvePublicAuthor("followtest")).thenReturn(author);
+        put("meta", "settings", object().put("enabled", true).put("collectionEnabled", true));
+        put("source", "7", get("source", "7").put("status", "PAUSED"));
+        when(judge.evaluate(any())).thenReturn(qualifyingQuote("MODEL_RELEASE", "Fresh release."));
+        var collector = new SourceCollector(store, provider, mock(com.xops.hub.service.CommunityHubService.class), new ObjectMapper(), clock);
+        var quotes = new AutoRepostService(store, collector, judge, auth, publisher, clock);
+        try {
+            collector.add("@followtest");
+            put("source", "777", get("source", "777").put("autoRepostEnabled", true)
+                    .put("autoRepostUnlimited", true).put("autoRepostMaxAgeHours", 24));
+            collector.setBatchIngestHook(quotes::processAuthorBatch);
+            clock.advanceMinutes(10);
+            if (pausedByBudget) when(provider.isPageReadBudgetExhausted()).thenReturn(true);
+            else when(provider.fetchTextPostsPage(eq("followtest"), eq("777"), eq(""), eq(100), any()))
+                    .thenThrow(new XDataProviderException(503, "timeline unavailable"));
+            collector.tick();
+            clock.advanceMinutes(10);
+            var missed = listenerPost("7777", "The publisher reported a release during the outage.", clock.instant().minusSeconds(60));
+            var cached = sourcePost("7777", "777", "followtest", missed.publishedAt().toEpochMilli());
+            put("material", "7777", cached);
+            quotes.processCandidate(get("source", "777"), cached);
+            verifyNoInteractions(judge, publisher);
+            when(provider.isPageReadBudgetExhausted()).thenReturn(false);
+            doReturn(new TwitterApiIoProvider.TextPostPage(author, List.of(missed), "", true)).when(provider)
+                    .fetchTextPostsPage(eq("followtest"), eq("777"), eq(""), eq(100), any());
+            if (!pausedByBudget) {
+                doReturn(new TwitterApiIoProvider.TextPostPage(author, List.of(missed), "", true)).when(provider)
+                        .fetchTextPostsPage(eq("followtest"), eq("777"), eq(""), eq(20), any());
+                var patrol = collector.syncSourceMaterialsForPatrol(get("source", "777"), Duration.ofHours(24).toMillis());
+                quotes.processAuthorBatch(get("source", "777"), patrol);
+                verifyNoInteractions(judge, publisher);
+            }
+            collector.tick();
+            assertNotNull(get("material", "7777"));
+            assertNull(get("auto_repost", "7777"));
+            verifyNoInteractions(judge, publisher);
+
+            clock.advanceMinutes(10);
+            var fresh = listenerPost("8888", "A separate release was announced after the connection recovered.", clock.instant().minusSeconds(30));
+            doReturn(new TwitterApiIoProvider.TextPostPage(author, List.of(fresh, missed), "", true)).when(provider)
+                    .fetchTextPostsPage(eq("followtest"), eq("777"), eq(""), eq(100), any());
+            when(publisher.createTweet(anyString(), anyString(), anyList(), eq("8888"))).thenReturn("98888");
+            collector.tick();
+            assertEquals("PUBLISHED", get("auto_repost", "8888").path("status").asText());
+            assertNull(get("auto_repost", "7777"));
+            verify(judge).evaluate(any());
+            verify(publisher).createTweet("local-token", "Fresh release.", List.of(), "8888");
+        } finally { quotes.shutdown(); collector.stop(); }
     }
 
     @Test void aCorrectionToAnAlreadyRejectedPostReentersTheNormalListenerHook() {
@@ -610,8 +672,9 @@ class AutoPublicationReliabilityTest {
         service.publishManualQuote("42", "elidlicom", "7", object().put("clientRequestId", "another").put("materialId", "202").put("commentText", "Other comment"));
         clock.advanceMinutes(90);
         assertEquals("NO_ELIGIBLE_CANDIDATE", service.runOwnerIdleRepostPatrol().path("status").asText());
-        gate.runDueRetries();
-        assertEquals("SKIPPED_AUTHOR_COOLDOWN", get("auto_repost", id).path("status").asText());
+        service.runOwnerIdleRepostPatrol();
+        assertEquals("FAILED", get("auto_repost", id).path("status").asText());
+        assertThrows(XDataProviderException.class, () -> service.retry(id, AutoPublishMode.REPOST));
         verify(publisher).createTweet(anyString(), anyString(), anyList(), eq(id));
         var items = service.authorTimeline("7", object().put("materialId", id)).path("items");
         var row = java.util.stream.StreamSupport.stream(items.spliterator(), false)
@@ -623,9 +686,9 @@ class AutoPublicationReliabilityTest {
             assertFalse(decision.path("authorCooldownExempt").asBoolean());
         }
         clock.advanceMinutes(24 * 60);
-        gate.runDueRetries();
-        assertEquals("PUBLISHED", get("auto_repost", id).path("status").asText());
-        verify(publisher, times(2)).createTweet(anyString(), anyString(), anyList(), eq(id));
+        service.runOwnerIdleRepostPatrol();
+        assertEquals("FAILED", get("auto_repost", id).path("status").asText());
+        verify(publisher).createTweet(anyString(), anyString(), anyList(), eq(id));
     }
 
     @Test void importedUnmonitoredAuthorsResolveByStableIdOrSavedHandle() {
@@ -848,7 +911,7 @@ class AutoPublicationReliabilityTest {
         } finally { collector.stop(); }
     }
 
-    @Test void automaticRetryWaitsForAnotherReceiptWithoutUsingItsAttempts() throws Exception {
+    @Test void clearingAnotherReceiptDoesNotResubmitAFailedQuote() throws Exception {
         failed(AutoPublishMode.REPOST);
         for (String id : List.of(TARGET, "202")) put("membership", id, object().put("topicId", "event"));
         put("material", "202", object().put("authorId", "7").put("username", "source"));
@@ -859,17 +922,15 @@ class AutoPublicationReliabilityTest {
         when(publisher.createTweet("local-token", "Other", List.of(), "202")).thenThrow(new XPublishClient.XPublishException(502, "lost", true));
         assertThrows(XPublishClient.XPublishException.class, () -> service.publishManualQuote("42", "elidlicom", "7",
                 object().put("materialId", "202").put("commentText", "Other").put("clientRequestId", "other")));
-        for (int i = 0; i < 3; i++) { clock.advanceMinutes(10); gate.runDueRetries(); }
-        assertEquals(0, get("auto_repost", TARGET).path("autoRetryAttempts").asInt());
-        assertEquals(0, gate.getRetrySnapshot("auto-repost:" + TARGET).retryCount());
-        assertEquals(PaidCapabilityGate.RetryState.PENDING, gate.getRetrySnapshot("auto-repost:" + TARGET).state());
+        clock.advanceMinutes(30);
+        assertFalse(get("auto_repost", TARGET).has("autoRetryAt"));
         var pending = get("publication", "manual-quote-other");
         new AssistantPublishing(store, null).verifyPublication("42", "manual-quote-other",
                 object().put("version", pending.path("version").asInt()).put("published", false));
         clock.advanceMinutes(10);
-        gate.runDueRetries();
-        assertEquals("9191", get("auto_repost", TARGET).path("publishedTweetId").asText());
-        verify(publisher, times(2)).createTweet("local-token", "Prepared body", List.of(), TARGET);
+        service.runOwnerIdleRepostPatrol();
+        assertEquals("FAILED", get("auto_repost", TARGET).path("status").asText());
+        verify(publisher).createTweet("local-token", "Prepared body", List.of(), TARGET);
     }
 
     @ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
@@ -1161,7 +1222,7 @@ class AutoPublicationReliabilityTest {
                 .put("publishedAt", clock.millis()));
         put("auto_repost", "9000", object().put("authorId", "7").put("status", "SKIPPED_COOLDOWN")
                 .put("deferredPendingEval", true).put("deferredUntilMs", clock.millis() - 1));
-        service.recheckDeferredCooldownCandidates();
+        service.recoverStaleRecords();
         service.processAuthorBatch(get("source", "7"), List.of(get("material", TARGET)));
         assertNull(get("auto_repost", TARGET));
         verifyNoInteractions(judge, auth, publisher);
@@ -1194,60 +1255,40 @@ class AutoPublicationReliabilityTest {
         verifyNoInteractions(publisher);
     }
 
-    @Test void restoredCooldownRefreshesTheOwnerTimelineAndRetainsTheCandidateOnFailure() {
-        var sources = (SourceCollector) ReflectionTestUtils.getField(service, "sources");
-        long recent = clock.millis() - 60000L;
+    @Test void aFailedOwnerTimelineCheckIsRecordedAndDoesNotReplayOnRecovery() {
+        SourceCollector sources = (SourceCollector) ReflectionTestUtils.getField(service, "sources");
         when(sources.fetchLatestAccountPostEpochMs("elidlicom", "42"))
-                .thenThrow(new XDataProviderException(503, "Timeline unavailable")).thenReturn(recent);
-        put("material", TARGET, object().put("authorId", "7").put("username", "source").put("kind", "POST")
-                .put("publishedAt", recent).put("text", "A sufficiently long post from the selected monitored author."));
-        put("auto_repost", TARGET, object().put("materialId", TARGET).put("authorId", "7").put("username", "source")
-                .put("status", "SKIPPED_COOLDOWN").put("deferredPendingEval", true).put("deferredUntilMs", clock.millis() - 1));
-        service.recheckDeferredCooldownCandidates();
-        assertTrue(get("auto_repost", TARGET).path("deferredPendingEval").asBoolean());
+                .thenThrow(new XDataProviderException(503, "Timeline unavailable")).thenReturn(0L);
+        ObjectNode original = sourcePost(TARGET, "7", "source", clock.millis());
+        put("material", TARGET, original);
+        service.processCandidate(get("source", "7"), original);
+        assertEquals("FAILED", get("auto_repost", TARGET).path("status").asText());
+        assertFalse(get("auto_repost", TARGET).has("deferredUntilMs"));
         clock.advanceMinutes(10);
-        service.recheckDeferredCooldownCandidates();
-        ObjectNode pending = get("auto_repost", TARGET);
-        assertEquals("SKIPPED_COOLDOWN", pending.path("status").asText());
-        assertEquals(recent + AutoRepostService.resolveOwnerTweetRequiredGapMs(recent), pending.path("deferredUntilMs").asLong());
-        verify(sources, times(2)).fetchLatestAccountPostEpochMs("elidlicom", "42");
+        service.recoverStaleRecords();
+        service.processCandidate(get("source", "7"), original);
+        service.runOwnerIdleRepostPatrol();
         verifyNoInteractions(judge, publisher);
     }
 
-    @ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void cooldownDefersRetriesAcrossRestartUntilTheFirstPermittedSend(boolean onlyOnTimeline) throws Exception {
-        failed(AutoPublishMode.REPOST);
-        when(publisher.createTweet("local-token", "Prepared body", List.of(), TARGET))
-                .thenThrow(new XPublishClient.XPublishException(429, "Definite rejection", false)).thenReturn("9901");
-        service.retry(TARGET, AutoPublishMode.REPOST);
-        finish();
+    @Test void startupAndRepeatedPollsOnlyForwardNewUnlimitedPostsEvenWithACustomLookback() throws Exception {
+        ObjectNode source = get("source", "7").put("autoRepostUnlimited", true).put("autoRepostMaxAgeHours", 24);
+        put("source", "7", source);
+        ObjectNode missed = sourcePost(TARGET, "7", "source", clock.millis() - 1_000);
+        put("material", TARGET, missed);
+        service.bindHook();
         clock.advanceMinutes(1);
-        long recent = clock.millis();
-        long next = recent + AutoRepostService.resolveOwnerTweetRequiredGapMs(recent);
-        if (onlyOnTimeline) {
-            var sources = (SourceCollector) ReflectionTestUtils.getField(service, "sources");
-            when(sources.fetchLatestAccountPostEpochMs("elidlicom", "42")).thenReturn(recent);
-        } else {
-            put("publication", "manual-post", object().put("status", "PUBLISHED").put("publishedAt", recent));
-        }
-        for (int check = 0; check < 3; check++) {
-            clock.advanceMinutes(10);
-            gate.runDueRetries();
-        }
-        String key = "auto-repost:" + TARGET;
-        assertEquals(PaidCapabilityGate.RetryState.PENDING, gate.getRetrySnapshot(key).state());
-        assertEquals(0, gate.getRetrySnapshot(key).retryCount());
-        assertEquals(next, get("auto_repost", TARGET).path("autoRetryAt").asLong());
-        assertEquals(0, get("auto_repost", TARGET).path("autoRetryAttempts").asInt());
-        verify(publisher).createTweet("local-token", "Prepared body", List.of(), TARGET);
-        var recovered = new PaidCapabilityGate(clock);
-        ReflectionTestUtils.setField(service, "paidGate", recovered);
-        service.recoverStaleRecords();
-        assertEquals(next, recovered.getRetrySnapshot(key).nextRetryAtEpochMs());
-        clock.now = Instant.ofEpochMilli(next);
-        recovered.runDueRetries();
-        assertEquals("PUBLISHED", get("auto_repost", TARGET).path("status").asText());
-        verify(publisher, times(2)).createTweet("local-token", "Prepared body", List.of(), TARGET);
+        ObjectNode fresh = sourcePost("102", "7", "source", clock.millis()).put("text", "Another new model release today.");
+        put("material", "102", fresh);
+        when(judge.evaluate(any())).thenReturn(qualifyingQuote("MODEL_RELEASE", "Launch."));
+        when(publisher.createTweet("local-token", "Launch.", List.of(), "102")).thenReturn("90902");
+        service.enqueueAuthorBatch(source, List.of(missed, fresh));
+        service.enqueueAuthorBatch(source, List.of(missed, fresh));
+        finish();
+        verify(judge).evaluate(any());
+        verify(publisher).createTweet("local-token", "Launch.", List.of(), "102");
+        verifyNoMoreInteractions(publisher);
+        assertNull(get("auto_repost", TARGET));
     }
 
     @ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
@@ -1294,7 +1335,7 @@ class AutoPublicationReliabilityTest {
         put("auto_repost", TARGET, get("auto_repost", TARGET).put("autoRetryAt", clock.millis() + 100));
         service.recoverStaleRecords();
         clock.advanceMinutes(11);
-        gate.runDueRetries();
+        service.runOwnerIdleRepostPatrol();
         verify(auth, times(1)).getValidWriteAccessToken("42", false);
         verifyNoInteractions(publisher);
     }
@@ -1314,20 +1355,20 @@ class AutoPublicationReliabilityTest {
         var client = new XPublishClient(props, new ObjectMapper(), pool, budget);
         ReflectionTestUtils.setField(client, "httpClient", http);
         var quotes = new AutoRepostService(store, mock(SourceCollector.class), judge, auth, client, clock);
-        ReflectionTestUtils.setField(quotes, "paidGate", gate);
+
         try {
             quotes.retry(TARGET, AutoPublishMode.REPOST);
             ((ExecutorService) ReflectionTestUtils.getField(quotes, "executor")).submit(() -> {}).get(10, TimeUnit.SECONDS);
             verifyNoInteractions(budget, http);
             assertEquals("FAILED", get("auto_repost", TARGET).path("status").asText());
-            assertNull(gate.getRetrySnapshot("auto-repost:" + TARGET));
+            assertFalse(get("auto_repost", TARGET).has("autoRetryAt"));
         } finally {
             quotes.shutdown();
             pool.shutdown();
         }
     }
 
-    @Test void restoredRetriesCountOnlyThePreviousDefiniteRemoteRefusal() {
+    @Test void legacyBudgetFailuresKeepTheirErrorAndLoseAllAutomaticRetryMetadata() {
         failed(AutoPublishMode.REPOST);
         for (int retry = 1; retry <= 3; retry++) {
             var row = get("auto_repost", TARGET);
@@ -1337,9 +1378,25 @@ class AutoPublicationReliabilityTest {
                     .put("error", retry == 1 ? "X 官方接口拒绝发布" : UpstreamBudgetGuard.BUDGET_REACHED_MESSAGE));
         }
         service.recoverStaleRecords();
-        assertEquals(1, gate.getRetrySnapshot("auto-repost:" + TARGET).retryCount());
-        assertEquals(1, get("auto_repost", TARGET).path("autoRetryAttempts").asInt());
-        assertTrue(get("auto_repost", TARGET).path("autoRetryAt").asLong() > clock.millis());
+        var row = get("auto_repost", TARGET);
+        assertEquals("FAILED", row.path("status").asText());
+        assertEquals(UpstreamBudgetGuard.BUDGET_REACHED_MESSAGE, row.path("error").asText());
+        assertFalse(row.has("autoRetryAttempts"));
+        assertFalse(row.has("autoRetryAt"));
+        verifyNoInteractions(publisher);
+    }
+
+    @Test void failedQuotesSurviveRetentionForTheEntireAutomaticSelectionWindow() {
+        failed(AutoPublishMode.REPOST);
+        long published = clock.millis() - Duration.ofDays(3).toMillis();
+        put("auto_repost", TARGET, get("auto_repost", TARGET).put("sourcePublishedAt", published));
+        store.purgeExpiredContent(AssistantRetention.cutoffMillis(clock.millis()),
+                clock.millis() - AutoRepostService.REWRITE_MAX_AGE_MS);
+        assertEquals("FAILED", get("auto_repost", TARGET).path("status").asText());
+        clock.advanceMinutes(30 * 24 * 60);
+        store.purgeExpiredContent(AssistantRetention.cutoffMillis(clock.millis()),
+                clock.millis() - AutoRepostService.REWRITE_MAX_AGE_MS);
+        assertNull(get("auto_repost", TARGET));
     }
 
     @Test void patrolChecksTheVerifiedHandleAndWaitsWhenItCannotReadTheOwnersLatestPost() {
@@ -1362,7 +1419,7 @@ class AutoPublicationReliabilityTest {
     }
 
     @Test @SuppressWarnings("unchecked")
-    void localTweetBudgetDefersWithoutSpendingDeliveryRetriesAndSendsOnceTheNextDay() throws Exception {
+    void localTweetBudgetRejectionRemainsFailedAfterTheNextBudgetWindow() throws Exception {
         var properties = new XOpsProperties();
         properties.setDiskCacheDir(data.resolve("budget").toString());
         properties.setOfficialBaseUrl("http://127.0.0.1:1/2");
@@ -1378,7 +1435,7 @@ class AutoPublicationReliabilityTest {
         when(http.send(any(java.net.http.HttpRequest.class), any())).thenReturn(ok);
         ReflectionTestUtils.setField(client, "httpClient", http);
         var quotes = new AutoRepostService(store, mock(SourceCollector.class), judge, auth, client, clock);
-        ReflectionTestUtils.setField(quotes, "paidGate", gate);
+
         try {
             PaidCapabilityGate.withCaller("renamed", "42", true, () -> {
                 guard.acquirePermit(java.net.URI.create("http://127.0.0.1:1/2/tweets"), "x_tweet_create");
@@ -1387,21 +1444,15 @@ class AutoPublicationReliabilityTest {
             failed(AutoPublishMode.REPOST);
             quotes.retry(TARGET, AutoPublishMode.REPOST);
             ((ExecutorService) ReflectionTestUtils.getField(quotes, "executor")).submit(() -> {}).get(10, TimeUnit.SECONDS);
-            for (int i = 0; i < 5; i++) {
-                clock.advanceMinutes(10);
-                gate.runDueRetries();
-            }
+            clock.advanceMinutes(50);
+            quotes.runOwnerIdleRepostPatrol();
             verifyNoInteractions(http);
-            assertEquals(0, gate.getRetrySnapshot("auto-repost:" + TARGET).retryCount());
-            assertEquals(0, get("auto_repost", TARGET).path("autoRetryAttempts").asInt());
-            assertTrue(get("auto_repost", TARGET).path("autoRetryAt").asLong() > clock.millis());
-            var restarted = new PaidCapabilityGate(clock);
-            ReflectionTestUtils.setField(quotes, "paidGate", restarted);
+            assertFalse(get("auto_repost", TARGET).has("autoRetryAt"));
             quotes.recoverStaleRecords();
             clock.advanceMinutes(24 * 60);
-            restarted.runDueRetries();
-            verify(http).send(any(java.net.http.HttpRequest.class), any());
-            assertEquals("PUBLISHED", get("auto_repost", TARGET).path("status").asText());
+            quotes.runOwnerIdleRepostPatrol();
+            verifyNoInteractions(http);
+            assertEquals("FAILED", get("auto_repost", TARGET).path("status").asText());
         } finally {
             quotes.shutdown();
             pool.shutdown();
@@ -1420,7 +1471,7 @@ class AutoPublicationReliabilityTest {
         service.retry(TARGET, mode);
         finish();
         clock.advanceMinutes(10);
-        gate.runDueRetries();
+        service.runOwnerIdleRepostPatrol();
         finish();
         ObjectNode auto = get(rewrite ? "auto_rewrite" : "auto_repost", TARGET);
         assertEquals("PUBLISHED", auto.path("status").asText());
@@ -1452,7 +1503,7 @@ class AutoPublicationReliabilityTest {
         assertTrue(store.pendingReceipts("auto-and-manual").isEmpty());
         assertThrows(XDataProviderException.class, () -> service.retry(TARGET, mode));
         clock.advanceMinutes(10);
-        gate.runDueRetries();
+        service.runOwnerIdleRepostPatrol();
         verify(publisher, times(1)).createTweet("local-token", "Prepared body", List.of(), quoteId);
     }
 
@@ -1499,7 +1550,7 @@ class AutoPublicationReliabilityTest {
         verifyNoInteractions(judge, publisher);
     }
 
-    @Test void automaticRetryDefersQuietHoursWithoutUsingItsBudget() throws Exception {
+    @Test void nextPublishingWindowDoesNotResubmitARejectedQuote() throws Exception {
         clock.now = Instant.parse("2026-11-27T02:55:00Z"); // 10:55 Beijing
         failed(AutoPublishMode.REPOST);
         when(publisher.createTweet("local-token", "Prepared body", List.of(), TARGET))
@@ -1507,16 +1558,13 @@ class AutoPublicationReliabilityTest {
         service.retry(TARGET, AutoPublishMode.REPOST);
         finish();
         clock.advanceMinutes(10);
-        gate.runDueRetries();
+        service.runOwnerIdleRepostPatrol();
         verify(publisher).createTweet("local-token", "Prepared body", List.of(), TARGET);
-        var pending = gate.getRetrySnapshot("auto-repost:" + TARGET);
-        assertEquals(0, pending.retryCount());
-        assertEquals(PaidCapabilityGate.RetryState.PENDING, pending.state());
-        assertEquals(Instant.parse("2026-11-27T17:00:05Z").toEpochMilli(), pending.nextRetryAtEpochMs());
-        clock.now = Instant.ofEpochMilli(pending.nextRetryAtEpochMs());
-        gate.runDueRetries();
-        assertEquals("PUBLISHED", get("auto_repost", TARGET).path("status").asText());
-        verify(publisher, times(2)).createTweet("local-token", "Prepared body", List.of(), TARGET);
+        assertFalse(get("auto_repost", TARGET).has("autoRetryAt"));
+        clock.now = Instant.parse("2026-11-27T17:00:05Z");
+        service.runOwnerIdleRepostPatrol();
+        assertEquals("FAILED", get("auto_repost", TARGET).path("status").asText());
+        verify(publisher).createTweet("local-token", "Prepared body", List.of(), TARGET);
     }
 
     @ParameterizedTest @EnumSource(AutoPublishMode.class)
@@ -1569,49 +1617,49 @@ class AutoPublicationReliabilityTest {
         verifyNoInteractions(publisher, judge);
     }
 
-    @Test void persistentDefinitiveRefusalStopsAfterExactlyThreeAutomaticAttempts() throws Exception {
-        failed(AutoPublishMode.REPOST);
-        when(publisher.createTweet("local-token", "Prepared body", List.of(), TARGET))
-                .thenThrow(new XPublishClient.XPublishException(429, "Definitive rejection", false));
-        service.retry(TARGET, AutoPublishMode.REPOST);
+    @Test void definiteRefusalEndsTheAttemptEvenWhenThePublisherRecovers() throws Exception {
+        ObjectNode original = sourcePost(TARGET, "7", "source", clock.millis() - 1_000);
+        put("material", TARGET, original);
+        when(judge.evaluate(any())).thenReturn(qualifyingQuote("MODEL_RELEASE", "Release comment."));
+        when(publisher.createTweet("local-token", "Release comment.", List.of(), TARGET))
+                .thenThrow(new XPublishClient.XPublishException(429, "Definitive rejection", false)).thenReturn("90901");
+        service.processCandidate(get("source", "7"), original);
+        assertEquals("FAILED", get("auto_repost", TARGET).path("status").asText());
+        clock.advanceMinutes(15);
+        service.runOwnerIdleRepostPatrol();
+        service.recoverStaleRecords();
+        service.runOwnerIdleRepostPatrol();
+        service.processCandidate(get("source", "7"), original);
         finish();
-        for (int i = 0; i < 5; i++) {
-            clock.advanceMinutes(10);
-            gate.runDueRetries();
-        }
-        var snapshot = gate.getRetrySnapshot("auto-repost:" + TARGET);
-        assertEquals(PaidCapabilityGate.RetryState.EXHAUSTED, snapshot.state());
-        assertEquals(3, snapshot.retryCount());
-        verify(publisher, times(4)).createTweet("local-token", "Prepared body", List.of(), TARGET);
+        verify(publisher, times(1)).createTweet("local-token", "Release comment.", List.of(), TARGET);
+        assertFalse(get("auto_repost", TARGET).has("autoRetryAt"));
     }
 
-    @Test void restartRestoresOriginalRetryDeadlineAndRemainingAttempts() throws Exception {
-        failed(AutoPublishMode.REPOST);
-        when(publisher.createTweet("local-token", "Prepared body", List.of(), TARGET))
-                .thenThrow(new XPublishClient.XPublishException(429, "Definitive rejection", false));
-        service.retry(TARGET, AutoPublishMode.REPOST);
-        finish();
-        PaidCapabilityGate current = gate;
-        for (int attempt = 0; attempt < 3; attempt++) {
-            long due = current.getRetrySnapshot("auto-repost:" + TARGET).nextRetryAtEpochMs();
-            clock.advanceMinutes(5);
-            current = new PaidCapabilityGate(clock);
-            ReflectionTestUtils.setField(service, "paidGate", current);
-            service.recoverStaleRecords();
-            var recovered = current.getRetrySnapshot("auto-repost:" + TARGET);
-            assertNotNull(recovered);
-            assertEquals(attempt, recovered.retryCount());
-            assertEquals(due, recovered.nextRetryAtEpochMs());
-            current.runDueRetries();
-            verify(publisher, times(attempt + 1)).createTweet("local-token", "Prepared body", List.of(), TARGET);
-            clock.advanceMinutes(5);
-            current.runDueRetries();
-        }
-        current = new PaidCapabilityGate(clock);
-        ReflectionTestUtils.setField(service, "paidGate", current);
+    @Test void restoredWriteAuthorizationOnlyPublishesANewMaterial() {
+        ObjectNode missed = sourcePost(TARGET, "7", "source", clock.millis() - 1_000);
+        put("material", TARGET, missed);
+        when(judge.evaluate(any())).thenReturn(qualifyingQuote("MODEL_RELEASE", "Release comment."));
+        when(auth.getValidWriteAccessToken("42", false)).thenThrow(new XDataProviderException(403, "Missing write authorization"))
+                .thenReturn("local-token");
+        service.processCandidate(get("source", "7"), missed);
+        assertEquals("AUTH_REQUIRED", get("auto_repost", TARGET).path("status").asText());
+        verifyNoInteractions(publisher);
         service.recoverStaleRecords();
-        assertNull(current.getRetrySnapshot("auto-repost:" + TARGET));
-        verify(publisher, times(4)).createTweet("local-token", "Prepared body", List.of(), TARGET);
+        service.processCandidate(get("source", "7"), missed);
+        clock.advanceMinutes(1);
+        when(auth.lastInteractiveWriteGrantAt("42")).thenReturn(clock.millis());
+        ObjectNode unseen = sourcePost("103", "7", "source", clock.millis() - 500);
+        put("material", "103", unseen);
+        service.processCandidate(get("source", "7"), unseen);
+        assertNull(get("auto_repost", "103"));
+        ObjectNode fresh = sourcePost("102", "7", "source", clock.millis()).put("text", "A different product has just launched.");
+        put("material", "102", fresh);
+        when(publisher.createTweet("local-token", "Release comment.", List.of(), "102")).thenReturn("90902");
+        service.processCandidate(get("source", "7"), fresh);
+        assertEquals("PUBLISHED", get("auto_repost", "102").path("status").asText());
+        assertEquals("AUTH_REQUIRED", get("auto_repost", TARGET).path("status").asText());
+        verify(publisher).createTweet("local-token", "Release comment.", List.of(), "102");
+        verifyNoMoreInteractions(publisher);
     }
 
     @Test void manualQuoteCanResumeAfterAuthorizationAndReplayItsReceipt() {

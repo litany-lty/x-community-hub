@@ -36,6 +36,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
@@ -83,6 +84,8 @@ public class SourceCollector {
     private final CommunityHubService communityHubService;
     private final ObjectMapper mapper;
     private final Clock clock;
+    // While all reads are paused no original is eligible. The first resumed poll sets the new lower bound.
+    private final AtomicLong automaticQuoteReadCutoff = new AtomicLong();
     private long nextReportInboundCheckAt;
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "content-source-collector");
@@ -164,6 +167,19 @@ public class SourceCollector {
         return source != null
                 && source.path("autoRepostEnabled").asBoolean(false)
                 && source.path("autoRepostUnlimited").asBoolean(false);
+    }
+
+    static boolean canEvaluateAutomaticQuote(ObjectNode previous, ObjectNode source) {
+        if (previous == null) return true;
+        // Only a completed editorial skip can be reconsidered after an explicit rule or source change.
+        return "SKIPPED".equals(previous.path("status").asText())
+                && previous.path("evaluatedAt").asLong() > 0L
+                && (previous.path("quoteSourceNeedsReview").asBoolean()
+                    || source.path("autoRepostRuleUpdatedAt").asLong() > previous.path("evaluatedAt").asLong());
+    }
+
+    long automaticQuoteReadCutoff() {
+        return automaticQuoteReadCutoff.get();
     }
 
     public static long resolveUnlimitedCutoffMs(ObjectNode source) {
@@ -474,7 +490,7 @@ public class SourceCollector {
                         if (live != null && "ACTIVE".equals(live.path("status").asText(""))) {
                             cacheRewritePage(tx, authorId, page, completedAt);
                             updateSourceProfile(live, authorId, pageAuthor);
-                            tx.put("source", authorId, live.put("lastSuccessAt", completedAt).put("error", ""));
+                            tx.put("source", authorId, recordSuccessfulSourceRead(live, nowMs, completedAt));
                         }
                         return null;
                     });
@@ -532,7 +548,7 @@ public class SourceCollector {
                         if (live != null && "ACTIVE".equals(live.path("status").asText(""))) {
                             cacheRewritePage(tx, authorId, page, completedAt);
                             updateSourceProfile(live, authorId, pageAuthor);
-                            tx.put("source", authorId, live.put("lastSuccessAt", completedAt).put("error", ""));
+                            tx.put("source", authorId, recordSuccessfulSourceRead(live, nowMs, completedAt));
                         }
                         return null;
                     });
@@ -666,6 +682,7 @@ public class SourceCollector {
                 return existing;
             }
             ObjectNode source = existing != null ? existing.deepCopy() : mapper.createObjectNode();
+            if (existing != null) source.put("autoRepostResumeAt", now);
             source.put("authorId", author.id()).put("username", author.username())
                     .put("displayName", value(author.displayName()))
                     .put("avatarUrl", value(author.avatarUrl()))
@@ -826,6 +843,8 @@ public class SourceCollector {
             if ("resume".equals(normalized)) {
                 long now = clock.millis();
                 long cutoff = AssistantRetention.cutoffMillis(now);
+                if (!"ACTIVE".equals(current.path("status").asText()) || !current.path("error").asText("").isBlank())
+                    next.put("autoRepostResumeAt", now);
                 long resumeAnchor = next.path("lastCompleteAt").asLong(0) > 0
                         ? Math.max(cutoff, next.path("lastCompleteAt").asLong() - SCAN_OVERLAP_MS)
                         : cutoff;
@@ -968,7 +987,10 @@ public class SourceCollector {
     private void tickInternal(boolean historyRequested) {
         purgeExpired();
         if (!backgroundCollectionEnabled && !historyRequested) return;
-        if (!store.hasCollectionSpace()) return;
+        if (!store.hasCollectionSpace()) {
+            automaticQuoteReadCutoff.set(Long.MAX_VALUE);
+            return;
+        }
         ObjectNode settings = store.tx(AssistantWorkflow::settings);
         boolean assistantCollectionActive = backgroundCollectionEnabled && hasBoundOwner()
                 && settings.path("enabled").asBoolean(false)
@@ -987,12 +1009,14 @@ public class SourceCollector {
         boolean paidBudgetExhausted = provider.isPageReadBudgetExhausted();
         boolean freeTimelineAvailable = provider.canReadTimelineForFree("");
         if (paidBudgetExhausted && !freeTimelineAvailable) {
+            if (assistantCollectionActive) automaticQuoteReadCutoff.set(Long.MAX_VALUE);
             reconcileMisclassifiedBudgetErrors(assistantCollectionActive);
             return;
         }
         if (assistantCollectionActive) {
             int defaultMinutes = settings.path("intervalMinutes").asInt(5);
             long now = clock.millis();
+            automaticQuoteReadCutoff.compareAndSet(Long.MAX_VALUE, now);
             List<ObjectNode> dueSources = store.tx(tx -> tx.all("source").stream()
                     .filter(s -> "ACTIVE".equals(s.path("status").asText()))
                     .filter(s -> sourceDue(s, now, resolveTierMinutes(s, defaultMinutes) * 60_000L, freeTimelineAvailable))
@@ -1002,8 +1026,10 @@ public class SourceCollector {
                     .limit(MAX_SOURCES_PER_TICK)
                     .map(ObjectNode::deepCopy).toList());
             for (ObjectNode due : dueSources) {
-                if (!store.hasCollectionSpace()) break;
-                if (!freeTimelineAvailable && provider.isPageReadBudgetExhausted()) break;
+                if (!store.hasCollectionSpace() || (!freeTimelineAvailable && provider.isPageReadBudgetExhausted())) {
+                    automaticQuoteReadCutoff.set(Long.MAX_VALUE);
+                    break;
+                }
                 collectSourcePage(due);
             }
             boolean publicationChanged = store.tx(tx -> {
@@ -1755,50 +1781,41 @@ public class SourceCollector {
                 if (!existedBefore) newIds.add(post.id());
             }
             cacheRewritePage(tx, sourceId, page, completedAt);
-            if (current.path("autoRepostEnabled").asBoolean()) {
+            ObjectNode next = recordSuccessfulSourceRead(current.deepCopy(), current.path("lastAttemptAt").asLong(completedAt), completedAt);
+            long quoteSince = next.path("autoRepostResumeAt").asLong();
+            if (current.path("autoRepostEnabled").asBoolean() && automaticQuoteReadCutoff() != Long.MAX_VALUE) {
                 boolean unlimited = isUnlimitedAutoRepost(current);
                 long unlimitedCutoff = unlimited ? resolveUnlimitedCutoffMs(current) : 0L;
                 long configuredMaxAgeMs = resolveConfiguredMaxAgeMs(current);
-                long ruleUpdatedAt = current.path("autoRepostRuleUpdatedAt").asLong(0L);
                 java.util.Map<String, ObjectNode> candidateById = new java.util.LinkedHashMap<>();
                 for (TextPost post : page.posts()) {
                     if (!sourceId.equals(post.authorId())) continue;
                     long pubAt = post.publishedAt() == null ? 0L : post.publishedAt().toEpochMilli();
-                    if (!newIds.contains(post.id())) {
-                        ObjectNode earlier = tx.get("auto_repost", post.id());
-                        String earlierStatus = earlier == null ? "" : earlier.path("status").asText("");
-                        boolean unlimitedFreshUnprocessed = unlimited && earlier == null
-                                && (unlimitedCutoff <= 0L || pubAt >= unlimitedCutoff);
-                        boolean windowEligible = configuredMaxAgeMs > 0L
-                                && pubAt > 0L && completedAt >= pubAt && completedAt - pubAt <= configuredMaxAgeMs
-                                && (earlier == null || ("SKIPPED".equals(earlierStatus)
-                                        && ruleUpdatedAt > earlier.path("evaluatedAt").asLong(0L)));
-                        boolean needsReviewRetry = earlier != null && earlier.path("quoteSourceNeedsReview").asBoolean()
-                                && Set.of("EVALUATING", "JUDGE_FAILED", "SKIPPED").contains(earlierStatus);
-                        if (!unlimitedFreshUnprocessed && !windowEligible && !needsReviewRetry) {
-                            continue;
-                        }
+                    if (pubAt < quoteSince) continue;
+                    ObjectNode earlier = tx.get("auto_repost", post.id());
+                    if (!canEvaluateAutomaticQuote(earlier, current)) continue;
+                    if (!newIds.contains(post.id()) && earlier == null) {
+                        boolean newUnlimitedPost = unlimited && pubAt >= unlimitedCutoff;
+                        boolean withinConfiguredWindow = configuredMaxAgeMs > 0L && pubAt > 0L
+                                && completedAt >= pubAt && completedAt - pubAt <= configuredMaxAgeMs;
+                        if (!newUnlimitedPost && !withinConfiguredWindow) continue;
                     }
                     ObjectNode saved = tx.rewriteMaterial(post.id(), completedAt);
                     if (saved != null) candidateById.put(post.id(), saved);
                 }
                 if (configuredMaxAgeMs > 0L) {
-                    for (ObjectNode m : tx.rewriteWindow(sourceId, "", completedAt - configuredMaxAgeMs, completedAt)) {
+                    for (ObjectNode m : tx.rewriteWindow(sourceId, "", Math.max(quoteSince, completedAt - configuredMaxAgeMs), completedAt)) {
                         String mid = m.path("id").asText("");
                         if (mid.isBlank() || candidateById.containsKey(mid)) continue;
                         ObjectNode earlier = tx.get("auto_repost", mid);
-                        String earlierStatus = earlier == null ? "" : earlier.path("status").asText("");
-                        boolean windowEligible = earlier == null
-                                || ("SKIPPED".equals(earlierStatus) && ruleUpdatedAt > earlier.path("evaluatedAt").asLong(0L));
-                        if (windowEligible) {
+                        if (canEvaluateAutomaticQuote(earlier, current)) {
                             candidateById.put(mid, m);
                         }
                     }
                 }
                 quoteCandidates.addAll(candidateById.values());
             }
-            ObjectNode next = current.deepCopy().put("lastSuccessAt", completedAt).put("error", "")
-                    .put("scanSince", scanSince)
+            next.put("scanSince", scanSince)
                     .put("cursor", scanComplete ? "" : page.nextCursor())
                     .put("cursorProvider", TIMELINE_PROVIDER)
                     .put("cursorEndpoint", TIMELINE_ENDPOINT)
@@ -1823,6 +1840,15 @@ public class SourceCollector {
                 }
             }
         }
+    }
+
+    private ObjectNode recordSuccessfulSourceRead(ObjectNode source, long startedAt, long completedAt) {
+        long since = source.path("autoRepostResumeAt").asLong();
+        long readCutoff = automaticQuoteReadCutoff();
+        if (readCutoff != Long.MAX_VALUE) since = Math.max(since, readCutoff);
+        if (!source.path("error").asText("").isBlank()) since = Math.max(since, startedAt);
+        if (since > 0L) source.put("autoRepostResumeAt", since);
+        return source.put("lastSuccessAt", completedAt).put("error", "");
     }
 
     private static void updateSourceProfile(ObjectNode source, String authorId, XUserSummary author) {

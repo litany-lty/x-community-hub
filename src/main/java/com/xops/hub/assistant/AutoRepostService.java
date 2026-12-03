@@ -27,7 +27,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Function;
@@ -42,9 +41,6 @@ public class AutoRepostService {
     private static final Logger log = LoggerFactory.getLogger(AutoRepostService.class);
     static final long MAX_FRESHNESS_AGE_MS = 4L * 60L * 60_000L;
     static final long PATROL_MAX_FRESHNESS_AGE_MS = 48L * 60L * 60_000L;
-    static final long MAX_AUTO_REPOST_RETRY_AGE_MS = PATROL_MAX_FRESHNESS_AGE_MS;
-    static final int MAX_PENDING_AUTO_REPOST_RETRIES = 2;
-    static final int MAX_DEFERRED_PENDING_EVAL_ITEMS = 12;
     private static final long OWNER_TIMELINE_MAX_AGE_MS = 5L * 60_000L;
     private static final long UNLIMITED_DEDUP_TIMELINE_MAX_AGE_MS = 60_000L;
     static final long RECENT_REPOST_FALLBACK_MAX_AGE_MS = 30L * 24L * 60L * 60_000L;
@@ -94,8 +90,6 @@ public class AutoRepostService {
     private final Clock clock;
     private final Map<String,ObjectNode> pendingAcceptedReceipts = new java.util.concurrent.ConcurrentHashMap<>();
     @Autowired(required = false)
-    private com.xops.hub.provider.PaidCapabilityGate paidGate;
-    @Autowired(required = false)
     private com.xops.hub.service.ScheduledTweetService scheduledTweetService;
     @Autowired(required = false)
     private com.xops.hub.service.CommunityHubService communityHubService;
@@ -108,13 +102,16 @@ public class AutoRepostService {
         t.setDaemon(true);
         return t;
     });
-    private final java.util.concurrent.ScheduledExecutorService deferredScheduler =
+    private final java.util.concurrent.ScheduledExecutorService patrolScheduler =
             Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "content-auto-repost-cd-wakeup");
+                Thread t = new Thread(r, "content-auto-repost-patrol-wakeup");
                 t.setDaemon(true);
                 return t;
             });
-    private final Map<String, Long> deferredSourceReadyAtMs = new java.util.concurrent.ConcurrentHashMap<>();
+    private long automaticQuotesStartedAt;
+    private final Object publishBudgetLock = new Object();
+    private boolean publishBudgetWasBlocked;
+    private volatile long publishBudgetResumedAt;
     private final java.util.concurrent.atomic.AtomicLong nextPatrolWakeupAtMs = new java.util.concurrent.atomic.AtomicLong(0L);
     private volatile java.util.function.IntSupplier randomDrawSupplier =
             () -> java.util.concurrent.ThreadLocalRandom.current().nextInt(1, 101);
@@ -264,9 +261,10 @@ public class AutoRepostService {
     void bindHook() {
         if (!isAutoRepostRuntimeEnabled()) {
             reconcileAcceptedReceipts();
-            log.info("Local/non-production runtime detected; auto-repost background ingest hooks and startup retries are disabled (preview remains available).");
+            log.info("Auto-repost background publishing is disabled in this runtime.");
             return;
         }
+        automaticQuotesStartedAt = clock.millis();
         recoverStaleRecords();
         sources.setIngestHook(this::enqueue);
         sources.setBatchIngestHook(this::enqueueAuthorBatch);
@@ -276,254 +274,37 @@ public class AutoRepostService {
         }
     }
 
-    List<String> recoverStaleRecords() {
+    void recoverStaleRecords() {
         reconcileAcceptedReceipts();
-        List<String> startupRetryIds = new ArrayList<>();
-        long budgetResetAt = XPublishClient.nextTweetPublishBudgetResetEpochMs(publishClient);
         store.tx(tx -> {
             for (String table : List.of("auto_repost", "auto_rewrite")) {
-                for (ObjectNode rec : tx.all(table)) {
-                    String id = rec.path("materialId").asText(rec.path("id").asText("")).strip();
-                    if (id.isBlank()) continue;
-                    String status = rec.path("status").asText("");
-                    boolean pendingRetry = "auto_repost".equals(table) && rec.path("autoRetryAt").asLong() > 0L;
-                    boolean oldBudgetRejection = "auto_repost".equals(table) && Set.of("AUTH_REQUIRED", "FAILED").contains(status)
-                            && UpstreamBudgetGuard.isBudgetBlockMessage(rec.path("error").asText())
-                            && !rec.path("budgetDeferred").asBoolean();
-                    if ("RETRY_QUEUED".equals(status) || oldBudgetRejection || pendingRetry
-                            && (Set.of("EVALUATING", "FAILED").contains(status) || WAITING_FOR_WINDOW.contains(status))) {
-                        ObjectNode pending = rec.deepCopy().put("status", WAITING_FOR_WINDOW.contains(status) ? status : "FAILED");
-                        if (oldBudgetRejection) {
-                            pending.put("budgetDeferred", true).put("autoRetryAttempts", nonBudgetRetryAttempts(tx, id, rec));
-                        }
-                        if ("auto_repost".equals(table)) {
-                            boolean isBudgetRow = oldBudgetRejection || pending.path("budgetDeferred").asBoolean();
-                            if (isBudgetRow && budgetResetAt == Long.MAX_VALUE) {
-                                pending.remove("autoRetryAt");
-                                if (!pending.equals(rec)) tx.put(table, id, pending);
-                                continue;
-                            }
-                            long dueAt = pendingRetry ? pending.path("autoRetryAt").asLong() : clock.millis() + 3_000L;
-                            if (isBudgetRow && budgetResetAt > dueAt) dueAt = budgetResetAt;
-                            pending.put("autoRetryAt", dueAt);
-                        }
-                        if (!pending.equals(rec)) tx.put(table, id, pending);
-                        if ("auto_repost".equals(table)) startupRetryIds.add(id);
-                    } else if ("EVALUATING".equals(status)) {
-                        tx.put(table, id, rec.deepCopy()
-                                .put("status", interruptedEvaluationStatus(tx, table, id, rec))
-                                .put("error", "服务重启中断判定，可手动重试"));
-                    } else if ("SENDING".equals(status)) {
-                        tx.put(table, id, rec.deepCopy()
-                                .put("status", "UNCERTAIN")
-                                .put("error", "发送途中服务重启，请先核实线上时间线避免重复发送"));
+                for (ObjectNode row : tx.all(table)) {
+                    String id = row.path("id").asText();
+                    String status = row.path("status").asText();
+                    ObjectNode next = row.deepCopy();
+                    if ("auto_repost".equals(table)) {
+                        clearAutoRetryFields(next);
                     }
+                    if ("SENDING".equals(status)) {
+                        next.put("status", "UNCERTAIN").put("error", "发送途中服务重启，请先核实线上时间线避免重复发送");
+                    } else if ("EVALUATING".equals(status)) {
+                        next.put("status", interruptedEvaluationStatus(tx, table, id, row))
+                                .put("error", "服务重启中断判定，可手动重试");
+                    } else if ("RETRY_QUEUED".equals(status)) {
+                        next.put("status", "FAILED");
+                        if (next.path("error").asText().isBlank()) next.put("error", "服务重启，已取消排队重试");
+                    }
+                    if (!next.equals(row)) tx.put(table, id, next);
                 }
             }
             return null;
         });
-        reconcileAutoRepostBacklog(clock.millis());
-        List<String> survivingRetryIds = new ArrayList<>();
-        String owner = store.boundOwnerId();
-        if (!owner.isBlank()) {
-            for (String id : startupRetryIds) {
-                ObjectNode row = store.tx(tx -> {
-                    var pending = tx.get("auto_repost", id);
-                    if (pending == null || pending.path("autoRetryAt").asLong(0L) <= 0L) return null;
-                    if (repostAuthorized(tx, pending, owner)) return pending;
-                    if (pending.has("autoRetryAt")) {
-                        pending.remove("autoRetryAt");
-                        tx.put("auto_repost", id, pending);
-                    }
-                    return null;
-                });
-                if (row == null) continue;
-                survivingRetryIds.add(id);
-                if (paidGate != null) {
-                    paidGate.restorePendingRetry("auto-repost:" + id, "x_tweet_create", PaidCapabilityGate.PRIVILEGED_USERNAME,
-                            owner, row.path("autoRetryAttempts").asInt(), row.path("autoRetryAt").asLong(), row.path("error").asText(),
-                            () -> runAutomaticRepostRetry(id), true);
-                }
-            }
-        } else {
-            for (String id : startupRetryIds) {
-                ObjectNode row = store.tx(tx -> tx.get("auto_repost", id));
-                if (row != null && row.path("autoRetryAt").asLong(0L) > 0L) {
-                    survivingRetryIds.add(id);
-                }
-            }
-        }
-        return survivingRetryIds;
     }
 
-    static boolean isArchiveFallbackRepost(ObjectNode rec) {
-        return rec != null && rec.path("candidateWindowMs").asLong(0L) > PATROL_MAX_FRESHNESS_AGE_MS;
-    }
-
-    private static long resolveRepostSourcePublishedAtMs(AssistantStore.Tx tx, String id, ObjectNode rec, long nowMs) {
-        long recPublished = rec.path("sourcePublishedAt").asLong(0L);
-        if (recPublished > 0L) return recPublished;
-        ObjectNode mat = tx.rewriteMaterial(id, nowMs);
-        return mat == null ? 0L : mat.path("publishedAt").asLong(0L);
-    }
-
-    private static boolean isAutoRepostRetryStale(AssistantStore.Tx tx, String id, ObjectNode rec, long nowMs) {
-        if (isArchiveFallbackRepost(rec)) return true;
-        long publishedAt = resolveRepostSourcePublishedAtMs(tx, id, rec, nowMs);
-        if (publishedAt > 0L && nowMs >= publishedAt && nowMs - publishedAt > MAX_AUTO_REPOST_RETRY_AGE_MS) {
-            return true;
-        }
-        long createdAt = rec.path("createdAt").asLong(0L);
-        return createdAt > 0L && nowMs >= createdAt && nowMs - createdAt > MAX_AUTO_REPOST_RETRY_AGE_MS;
-    }
-
-    private static ObjectNode cancelQueuedAutoRepost(ObjectNode rec, String reason) {
-        ObjectNode next = rec.deepCopy();
-        next.remove(List.of("autoRetryAt", "autoRetryAttempts", "automaticRetryRunning",
-                "deferredPendingEval", "deferredUntilMs", "budgetDeferred", "quoteSourceNeedsReview"));
-        return next.put("status", "SKIPPED").put("reason", reason);
-    }
-
-    private static boolean isPendingAutoRepostRetryStatus(String status) {
-        return "FAILED".equals(status) || WAITING_FOR_WINDOW.contains(status);
-    }
-
-    private static boolean isActivePendingAutoRetry(ObjectNode rec) {
-        if (rec == null || rec.path("autoRetryAt").asLong(0L) <= 0L) return false;
-        String status = rec.path("status").asText("");
-        return isPendingAutoRepostRetryStatus(status)
-                || ("EVALUATING".equals(status) && rec.path("automaticRetryRunning").asBoolean(false));
-    }
-
-    private static ObjectNode clearAutoRetryFields(ObjectNode rec) {
-        rec.remove(List.of("autoRetryAt", "automaticRetryRunning", "budgetDeferred"));
-        return rec;
-    }
-
-    int countPendingAutoRepostRetries() {
-        return store.tx(tx -> {
-            int count = 0;
-            for (ObjectNode rec : tx.all("auto_repost")) {
-                if (isActivePendingAutoRetry(rec)) {
-                    count++;
-                }
-            }
-            return count;
-        });
-    }
-
-    int reconcileAutoRepostBacklog(long nowMs) {
-        record RankedPendingRow(String id, ObjectNode rec, long publishedAt, long createdAt, long updatedAt) { }
-        Comparator<RankedPendingRow> newestFirst = Comparator
-                .comparingLong(RankedPendingRow::publishedAt)
-                .thenComparingLong(RankedPendingRow::createdAt)
-                .thenComparingLong(RankedPendingRow::updatedAt)
-                .thenComparing(RankedPendingRow::id)
-                .reversed();
-
-        List<String> discardedRetryIds = new ArrayList<>();
-        int canceledCount = store.tx(tx -> {
-            int canceled = 0;
-            List<RankedPendingRow> activeRetries = new ArrayList<>();
-            List<RankedPendingRow> deferredEvals = new ArrayList<>();
-            for (ObjectNode rec : tx.all("auto_repost")) {
-                String id = rec.path("materialId").asText(rec.path("id").asText("")).strip();
-                if (id.isBlank()) continue;
-                String status = rec.path("status").asText("");
-                if (QUOTE_DELIVERY_STATUSES.contains(status)) continue;
-
-                long retryAt = rec.path("autoRetryAt").asLong(0L);
-                if (retryAt > 0L) {
-                    if (!isActivePendingAutoRetry(rec)) {
-                        tx.put("auto_repost", id, clearAutoRetryFields(rec.deepCopy()));
-                        discardedRetryIds.add(id);
-                        canceled++;
-                    } else if (isAutoRepostRetryStale(tx, id, rec, nowMs)) {
-                        String reason = isArchiveFallbackRepost(rec)
-                                ? "历史回溯候选不进入延迟重试队列，已自动取消"
-                                : "原帖或重试等待已超过 48 小时时效窗口，已自动取消重试";
-                        tx.put("auto_repost", id, cancelQueuedAutoRepost(rec, reason));
-                        discardedRetryIds.add(id);
-                        canceled++;
-                    } else {
-                        activeRetries.add(new RankedPendingRow(
-                                id,
-                                rec,
-                                resolveRepostSourcePublishedAtMs(tx, id, rec, nowMs),
-                                rec.path("createdAt").asLong(0L),
-                                rec.path("updatedAt").asLong(0L)
-                        ));
-                    }
-                    continue;
-                }
-
-                if (rec.path("deferredPendingEval").asBoolean(false)) {
-                    long publishedAt = resolveRepostSourcePublishedAtMs(tx, id, rec, nowMs);
-                    if (!isArchiveFallbackRepost(rec) && publishedAt > 0L && nowMs >= publishedAt
-                            && nowMs - publishedAt > PATROL_MAX_FRESHNESS_AGE_MS) {
-                        tx.put("auto_repost", id, cancelQueuedAutoRepost(rec, "冷却等待期间原帖已超过 48 小时时效，已自动取消评估"));
-                        canceled++;
-                    } else {
-                        deferredEvals.add(new RankedPendingRow(
-                                id,
-                                rec,
-                                publishedAt,
-                                rec.path("createdAt").asLong(0L),
-                                rec.path("updatedAt").asLong(0L)
-                        ));
-                    }
-                }
-            }
-
-            if (activeRetries.size() > MAX_PENDING_AUTO_REPOST_RETRIES) {
-                activeRetries.sort(newestFirst);
-                for (int i = MAX_PENDING_AUTO_REPOST_RETRIES; i < activeRetries.size(); i++) {
-                    RankedPendingRow evicted = activeRetries.get(i);
-                    tx.put("auto_repost", evicted.id(), cancelQueuedAutoRepost(
-                            evicted.rec(),
-                            "自动转发待重试队列超过防积压上限（最多保留最新 " + MAX_PENDING_AUTO_REPOST_RETRIES + " 条），旧候选自动取消"
-                    ));
-                    discardedRetryIds.add(evicted.id());
-                    canceled++;
-                }
-            }
-
-            if (deferredEvals.size() > MAX_DEFERRED_PENDING_EVAL_ITEMS) {
-                deferredEvals.sort(newestFirst);
-                for (int i = MAX_DEFERRED_PENDING_EVAL_ITEMS; i < deferredEvals.size(); i++) {
-                    RankedPendingRow evicted = deferredEvals.get(i);
-                    tx.put("auto_repost", evicted.id(), cancelQueuedAutoRepost(
-                            evicted.rec(),
-                            "冷却待评估队列超过防积压上限，旧候选自动取消"
-                    ));
-                    canceled++;
-                }
-            }
-            return canceled;
-        });
-
-        if (paidGate != null) {
-            for (String id : discardedRetryIds) {
-                paidGate.discardRetry("auto-repost:" + id);
-            }
-        }
-        return canceledCount;
-    }
-
-    private static int nonBudgetRetryAttempts(AssistantStore.Tx tx, String id, ObjectNode row) {
-        int attempts = row.path("autoRetryAttempts").asInt();
-        if (attempts == 0) return 0;
-        var revisions = tx.versions("auto_repost", id);
-        for (int i = 0; i + 1 < revisions.size(); i++) {
-            var after = revisions.get(i);
-            var before = revisions.get(i + 1);
-            if ("EVALUATING".equals(after.path("status").asText()) && !after.path("automaticRetryRunning").asBoolean()) break;
-            if ("FAILED".equals(after.path("status").asText()) && "SENDING".equals(before.path("status").asText())
-                    && before.path("automaticRetryRunning").asBoolean() && UpstreamBudgetGuard.isBudgetBlockMessage(after.path("error").asText())
-                    && after.path("autoRetryAttempts").asInt() > before.path("autoRetryAttempts").asInt()) attempts--;
-        }
-        // A legacy export may contain just the last revision of an exhausted local rejection.
-        return Math.max(0, Math.min(attempts, PaidCapabilityGate.MAX_IDEMPOTENT_RETRIES - 1));
+    private static ObjectNode clearAutoRetryFields(ObjectNode row) {
+        row.remove(List.of("autoRetryAt", "autoRetryAttempts", "automaticRetryRunning",
+                "budgetDeferred", "deferredPendingEval", "deferredUntilMs"));
+        return row;
     }
 
     public ObjectNode retry(String materialId) {
@@ -547,7 +328,7 @@ public class AutoRepostService {
                     && !("PUBLISHED".equals(row.path("status").asText())
                         && existing.path("publishedTweetId").equals(row.path("publishedTweetId"))))
                 throw new XDataProviderException(409, "已有不同的成功回执，请刷新后核对");
-            row.remove(List.of("autoRetryAt", "autoRetryAttempts", "automaticRetryRunning", "deferredPendingEval"));
+            clearAutoRetryFields(row);
             if ("PUBLISHED".equals(row.path("status").asText())) {
                 if (!rewrite && !row.hasNonNull("requestedQuoteTweetId") && row.hasNonNull("quoteTweetId"))
                     row.put("requestedQuoteTweetId", row.path("quoteTweetId").asText());
@@ -569,161 +350,11 @@ public class AutoRepostService {
         return verified;
     }
 
-    private void runAutomaticRepostRetry(String id) {
-        // The ledger counts the outcome of the actual send on the serial publisher.
-        CompletableFuture.runAsync(() -> {
-            if (!isAutoRepostRuntimeEnabled()) return;
-            reconcileAcceptedReceipts();
-            reconcileAutoRepostBacklog(clock.millis());
-            ObjectNode eligible = store.tx(tx -> {
-                ObjectNode rec = tx.get("auto_repost", id);
-                if (rec == null || rec.path("autoRetryAt").asLong() <= 0L) return null;
-                if (("FAILED".equals(rec.path("status").asText()) || WAITING_FOR_WINDOW.contains(rec.path("status").asText()))
-                        && repostAuthorized(tx, rec, null)) return rec;
-                rec.remove("autoRetryAt");
-                tx.put("auto_repost", id, rec);
-                return null;
-            });
-            if (eligible == null) return;
-            boolean unlimited = store.tx(tx -> isUnlimitedRepostRecord(tx, tx.get("auto_repost", id)));
-            if (!unlimited && deferQuietRetry(id)) return;
-            long budgetResetAt = XPublishClient.nextTweetPublishBudgetResetEpochMs(publishClient);
-            if (budgetResetAt == Long.MAX_VALUE) {
-                store.tx(tx -> {
-                    var row = tx.get("auto_repost", id);
-                    if (row != null && ("FAILED".equals(row.path("status").asText()) || WAITING_FOR_WINDOW.contains(row.path("status").asText()))) {
-                        row.remove(List.of("autoRetryAt", "automaticRetryRunning"));
-                        tx.put("auto_repost", id, row.put("status", "FAILED").put("error", UpstreamBudgetGuard.BUDGET_REACHED_MESSAGE));
-                    }
-                    return null;
-                });
-                return;
-            }
-            if (budgetResetAt > clock.millis()) {
-                deferBudgetRepostRetry(id, eligible.path("status").asText(), budgetResetAt, UpstreamBudgetGuard.BUDGET_REACHED_MESSAGE);
-                return;
-            }
-            var owner = store.tx(AssistantStore.Tx::ownerBinding);
-            if (owner == null) return;
-            String ownerId = owner.path("accountId").asText();
-            String ownerUsername = owner.path("username").asText("").replaceFirst("^@+", "");
-            if (!unlimited
-                    && !store.tx(tx -> recentOwnerTimelineCheck(tx, ownerId, ownerUsername, clock.millis()))
-                    && refreshOwnerTimeline(ownerId, ownerUsername) < 0L) {
-                long nextRetryAt = resolveBudgetRetryAtMs(clock.millis());
-                if (nextRetryAt == Long.MAX_VALUE) return;
-                deferRepostRetry(id, eligible.path("status").asText(), nextRetryAt,
-                        "暂时无法核实发布账号的最新发帖时间，稍后重查");
-                return;
-            }
-            try {
-                retryRepost(id, ownerId);
-            } catch (RepostCooldown cooldown) {
-                deferRepostRetry(id, cooldown.status, cooldown.readyAt, cooldown.getMessage());
-                return;
-            } catch (RuntimeException interrupted) {
-                store.tx(tx -> {
-                    var row = tx.get("auto_repost", id);
-                    if (row != null && "FAILED".equals(row.path("status").asText())) {
-                        scheduleNextAttempt(row, row.path("autoRetryAttempts").asInt() + 1);
-                        tx.put("auto_repost", id, row);
-                    }
-                    return null;
-                });
-                throw interrupted;
-            }
-            ObjectNode result = store.tx(tx -> tx.get("auto_repost", id));
-            if (result != null && result.path("autoRetryAt").asLong(0L) > 0L
-                    && WAITING_FOR_WINDOW.contains(result.path("status").asText()))
-                deferRepostRetry(id, result.path("status").asText(), result.path("autoRetryAt").asLong(), result.path("reason").asText());
-        }, executor).join();
-    }
-
-    private boolean deferQuietRetry(String id) {
-        long now = clock.millis();
-        if (!isInAutoRepostQuietWindow(now)) return false;
-        long next = com.xops.hub.config.XOpsProperties.nextQuietWindowEndEpochMs(
-                now, AssistantRetention.ZONE, quietStartHour(), quietEndHour());
-        deferRepostRetry(id, "SKIPPED_QUIET_HOURS", next, quietWindowReason());
-        return true;
-    }
-
-    private void deferRepostRetry(String id, String status, long readyAt, String reason) {
-        long now = clock.millis();
-        long next = Math.max(now + 1L, readyAt);
-        boolean pending = store.tx(tx -> {
-            var row = tx.get("auto_repost", id);
-            if (row == null || !("FAILED".equals(row.path("status").asText()) || WAITING_FOR_WINDOW.contains(row.path("status").asText()))) return false;
-            if (isAutoRepostRetryStale(tx, id, row, now)) {
-                tx.put("auto_repost", id, cancelQueuedAutoRepost(row, "原帖或重试等待已超过 48 小时时效窗口，已自动取消重试"));
-                return false;
-            }
-            ObjectNode updated = row.deepCopy();
-            updated.remove("automaticRetryRunning");
-            updated.put("status", status).put("autoRetryAt", next).put("reason", reason);
-            if (!updated.equals(row)) tx.put("auto_repost", id, updated);
-            return true;
-        });
-        if (!pending) {
-            if (paidGate != null) paidGate.discardRetry("auto-repost:" + id);
-            return;
-        }
-        reconcileAutoRepostBacklog(now);
-        boolean stillQueued = store.tx(tx -> {
-            var row = tx.get("auto_repost", id);
-            return row != null && row.path("autoRetryAt").asLong(0L) > 0L;
-        });
-        if (stillQueued && (paidGate == null || !paidGate.deferRunningRetry("auto-repost:" + id, next))) {
-            deferredScheduler.schedule(() -> runAutomaticRepostRetry(id), Math.max(1L, next - now),
-                    java.util.concurrent.TimeUnit.MILLISECONDS);
-        }
-    }
-
-    private void deferBudgetRepostRetry(String id, String status, long readyAt, String errorMessage) {
-        long now = clock.millis();
-        long next = Math.max(now + PaidCapabilityGate.RETRY_INTERVAL_MS, readyAt);
-        boolean pending = store.tx(tx -> {
-            var row = tx.get("auto_repost", id);
-            if (row == null || !("FAILED".equals(row.path("status").asText()) || WAITING_FOR_WINDOW.contains(row.path("status").asText()))) return false;
-            if (isAutoRepostRetryStale(tx, id, row, now)) {
-                tx.put("auto_repost", id, cancelQueuedAutoRepost(row, "原帖或重试等待已超过 48 小时时效窗口，已自动取消重试"));
-                return false;
-            }
-            ObjectNode updated = row.deepCopy();
-            updated.remove("automaticRetryRunning");
-            updated.put("status", status).put("budgetDeferred", true).put("autoRetryAt", next).put("error", errorMessage);
-            if (!updated.equals(row)) tx.put("auto_repost", id, updated);
-            return true;
-        });
-        if (!pending) {
-            if (paidGate != null) paidGate.discardRetry("auto-repost:" + id);
-            return;
-        }
-        reconcileAutoRepostBacklog(now);
-        boolean stillQueued = store.tx(tx -> {
-            var row = tx.get("auto_repost", id);
-            return row != null && row.path("autoRetryAt").asLong(0L) > 0L;
-        });
-        if (stillQueued && (paidGate == null || !paidGate.deferRunningRetry("auto-repost:" + id, next))) {
-            deferredScheduler.schedule(() -> runAutomaticRepostRetry(id), Math.max(1L, next - now),
-                    java.util.concurrent.TimeUnit.MILLISECONDS);
-        }
-    }
-
-    private long resolveBudgetRetryAtMs(long now) {
-        long resetAt = XPublishClient.nextTweetPublishBudgetResetEpochMs(publishClient);
-        if (resetAt == Long.MAX_VALUE) return Long.MAX_VALUE;
-        long minRetryAt = now + PaidCapabilityGate.RETRY_INTERVAL_MS;
-        return resetAt > minRetryAt ? resetAt : minRetryAt;
-    }
-
     private static final class RepostCooldown extends XDataProviderException {
         final String status;
-        final long readyAt;
-        RepostCooldown(String status, long readyAt, String reason) {
+        RepostCooldown(String status, String reason) {
             super(409, reason);
             this.status = status;
-            this.readyAt = readyAt;
         }
     }
 
@@ -738,10 +369,10 @@ public class AutoRepostService {
         DualCooldown cd = computeLiveDualCooldown(tx, AssistantWorkflow.settings(tx), ownerId, ownerUsername,
                 rec.path("authorId").asText(), username, materialId, now);
         if ((!exemptAuthor || strictRepostAuthorLock(rec)) && cd.authorCdActive())
-            return new RepostCooldown("SKIPPED_AUTHOR_COOLDOWN", Math.max(cd.authorReadyAtMs(), cd.globalReadyAtMs()),
+            return new RepostCooldown("SKIPPED_AUTHOR_COOLDOWN",
                     "16 小时内已转发过 @" + username + "，避免连续转发同一人");
         if (cd.globalCdActive())
-            return new RepostCooldown("SKIPPED_COOLDOWN", cd.globalReadyAtMs(), "距我账号上一条推文未满 "
+            return new RepostCooldown("SKIPPED_COOLDOWN", "距我账号上一条推文未满 "
                     + cd.globalRequiredMinutes() + " 分钟（还差约 " + cd.globalRemainingMinutes() + " 分钟），暂不引用转发");
         return null;
     }
@@ -761,19 +392,18 @@ public class AutoRepostService {
             return rewrite ? AutoPublishMode.REWRITE : AutoPublishMode.REPOST;
         });
         if (reassess && mode != AutoPublishMode.REWRITE) throw new IllegalArgumentException("请指定要重新评估的洗稿");
-        return mode == AutoPublishMode.REWRITE ? retryRewrite(id, reassess) : retryRepost(id, null);
+        return mode == AutoPublishMode.REWRITE ? retryRewrite(id, reassess) : retryRepost(id);
     }
 
-    private ObjectNode retryRepost(String id, String checkedOwnerId) {
-        boolean automatic = checkedOwnerId != null;
+    private ObjectNode retryRepost(String id) {
         record CheckedRetryMeta(ObjectNode owner, boolean unlimited) { }
         CheckedRetryMeta checkedMeta = store.tx(tx -> {
-            ObjectNode existing = requireRetryableRepost(tx, id, checkedOwnerId);
+            ObjectNode existing = requireRetryableRepost(tx, id, null);
             return new CheckedRetryMeta(tx.ownerBinding(), isUnlimitedRepostRecord(tx, existing));
         });
         ObjectNode checkedOwner = checkedMeta.owner();
         String checkedId = checkedOwner.path("accountId").asText();
-        if (!automatic && !checkedMeta.unlimited()
+        if (!checkedMeta.unlimited()
                 && refreshOwnerTimeline(checkedId, checkedOwner.path("username").asText().replaceFirst("^@+", "")) < 0L)
             throw new XDataProviderException(503, "暂时无法核实发布账号的最新发帖时间，请稍后重试");
         record RetryPlan(
@@ -797,14 +427,8 @@ public class AutoRepostService {
             String topicId = tx.publicationTopic(existing, id);
             ObjectNode owner = tx.ownerBinding();
             String ownerAccountId = owner.path("accountId").asText("");
-            ObjectNode conflict = repostConflict(tx, id, topicId);
-            if (conflict != null) {
-                if (!automatic) throw new XDataProviderException(409, "该素材或选题已发送或回执待确认");
-                if (!"PUBLISHED".equals(conflict.path("status").asText()))
-                    throw new RepostCooldown("SKIPPED_COOLDOWN", nowMs + PaidCapabilityGate.RETRY_INTERVAL_MS, "同一原帖或选题的发布回执待核实，稍后重查");
-                existing.remove(List.of("autoRetryAt", "automaticRetryRunning"));
-                tx.put("auto_repost", id, existing.put("status", "SKIPPED_DUPLICATE").put("reason", "该素材或选题已有发布回执"));
-                return null;
+            if (repostConflict(tx, id, topicId) != null) {
+                throw new XDataProviderException(409, "该素材或选题已发送或回执待确认");
             }
             String ownerUsername = owner.path("username").asText("i");
             boolean unlimited = isUnlimitedRepostRecord(tx, existing);
@@ -819,15 +443,13 @@ public class AutoRepostService {
                     && !existingComment.isBlank() && matchesEvaluatedQuote(tx, existing, liveMaterial);
             ObjectNode liveSource = tx.get("source", existing.path("authorId").asText());
             ObjectNode prefs = AssistantWorkflow.preferences(tx);
-            ObjectNode evaluating = existing.deepCopy().put("topicId", topicId).put("ownerAccountId", ownerAccountId).put("automaticRetryRunning", automatic);
+            ObjectNode evaluating = clearAutoRetryFields(existing.deepCopy()).put("topicId", topicId).put("ownerAccountId", ownerAccountId);
             if (liveMaterial != null) evaluating.put("quoteSourceFingerprint", quoteSourceFingerprint(liveMaterial));
             if (!reuseComment) {
                 evaluating.remove(List.of("commentText", "quoteSourceNeedsReview"));
                 if (liveMaterial != null) evaluating.put("quoteAuthorFollowers", quoteAuthorFollowers(liveSource, liveMaterial))
                         .put("previewMaterialFingerprint", previewMaterialFingerprint(liveMaterial));
             }
-            evaluating.remove("budgetDeferred");
-            if (!automatic) evaluating.remove(List.of("autoRetryAttempts", "autoRetryAt"));
             ObjectNode updated = tx.put("auto_repost", id, evaluating.put("status", "EVALUATING").put("error", ""));
             return new RetryPlan(
                     updated,
@@ -844,8 +466,7 @@ public class AutoRepostService {
             );
         });
 
-        if (plan == null) return store.tx(tx -> tx.get("auto_repost", id));
-        Runnable attempt = () -> {
+        executor.submit(() -> {
             try {
                 if (plan.reuseComment()) {
                     dispatchCommentAndPublish(
@@ -856,7 +477,7 @@ public class AutoRepostService {
                             plan.existingComment(),
                             null,
                             0L,
-                            automatic && !plan.unlimited()
+                            false
                     );
                 } else if (plan.material() == null) {
                     store.tx(tx -> {
@@ -868,7 +489,6 @@ public class AutoRepostService {
                         }
                         return null;
                     });
-                    if (paidGate != null) paidGate.discardRetry("auto-repost:" + id);
                 } else {
                     evaluateAndPublish(
                             id,
@@ -881,19 +501,16 @@ public class AutoRepostService {
                             plan.preferencesText(),
                             clock.millis(),
                             false,
-                            automatic && !plan.unlimited(),
+                            false,
                             false,
                             plan.unlimited()
                     );
                 }
             } catch (RuntimeException ex) {
                 markEvaluationFailed("auto_repost", id, safeError(ex));
-                if (automatic) throw ex;
                 log.warn("Auto-repost retry failed for material {}: {}", id, ex.getMessage());
             }
-        };
-        if (automatic) attempt.run();
-        else executor.submit(attempt);
+        });
         return plan.updated();
     }
 
@@ -981,15 +598,15 @@ public class AutoRepostService {
             if (globalCdActive && authorCdActive) {
                 long remHrs = Math.max(1L, (authorRemainingMinutes + 59L) / 60L);
                 return "全局 CD（1小时+" + globalJitterMinutes + "分钟，余约 " + globalRemainingMinutes
-                        + " 分钟）与账号 16h CD（余约 " + remHrs + " 小时）均未解除，待 CD 解除后再做判断";
+                        + " 分钟）与账号 16h CD（余约 " + remHrs + " 小时）均未解除";
             }
             if (globalCdActive) {
                 return "全局 CD 冷却中（距我账号上一条推文不足 1小时+" + globalJitterMinutes
-                        + "分钟，还差约 " + globalRemainingMinutes + " 分钟），待 CD 解除后再做判断";
+                        + "分钟，还差约 " + globalRemainingMinutes + " 分钟）";
             }
             if (authorCdActive) {
                 long remHrs = Math.max(1L, (authorRemainingMinutes + 59L) / 60L);
-                return "账号 CD 冷却中（16 小时内已转载过该作者，还差约 " + remHrs + " 小时），待 CD 解除后再做判断";
+                return "账号 CD 冷却中（16 小时内已转载过该作者，还差约 " + remHrs + " 小时）";
             }
             return "";
         }
@@ -2138,9 +1755,8 @@ public class AutoRepostService {
                 && rec.path("quoteAuthorFollowers").asLong(m.path("authorFollowersCount").asLong()) == quoteAuthorFollowers(effectiveSource, m)) {
             String recStatus = rec.path("status").asText("");
             boolean hasScores = rec.has("viralScore") && rec.path("viralScore").asInt(0) > 0;
-            boolean deferredWithoutEval = rec.path("deferredPendingEval").asBoolean(false)
-                    || (("SKIPPED_COOLDOWN".equals(recStatus) || "SKIPPED_AUTHOR_COOLDOWN".equals(recStatus)) && !hasScores);
-            boolean isGuardSkip = !deferredWithoutEval && Set.of(
+            boolean skippedBeforeEvaluation = WAITING_FOR_WINDOW.contains(recStatus) && !hasScores;
+            boolean isGuardSkip = !skippedBeforeEvaluation && Set.of(
                     "SKIPPED_DUPLICATE", "SKIPPED_LIMIT", "SKIPPED_COOLDOWN", "SKIPPED_AUTHOR_COOLDOWN"
             ).contains(recStatus);
             if ("PUBLISHED".equals(recStatus) || hasScores || isGuardSkip) {
@@ -3238,7 +2854,7 @@ public class AutoRepostService {
     @PreDestroy
     void shutdown() {
         executor.shutdownNow();
-        deferredScheduler.shutdownNow();
+        patrolScheduler.shutdownNow();
     }
 
     private static boolean isUnlimitedRepostRecord(AssistantStore.Tx tx, ObjectNode rec) {
@@ -3252,18 +2868,13 @@ public class AutoRepostService {
     }
 
     public void enqueueAuthorBatch(ObjectNode source, List<ObjectNode> materials) {
-        if (!isAutoRepostRuntimeEnabled()) return;
-        long nowMs = clock.millis();
-        if (!SourceCollector.isUnlimitedAutoRepost(source) && isInAutoRepostQuietWindow(nowMs)) {
-            scheduleQuietWindowEndWakeup(nowMs);
-            return;
-        }
-        if (source == null || materials == null || materials.isEmpty()) return;
+        if (!isAutoRepostRuntimeEnabled() || source == null || materials == null || materials.isEmpty()) return;
+        long receivedAt = clock.millis();
         ObjectNode sourceCopy = source.deepCopy();
         List<ObjectNode> copies = materials.stream().map(ObjectNode::deepCopy).toList();
         executor.submit(() -> {
             try {
-                processAuthorBatch(sourceCopy, copies);
+                processAuthorBatchInternal(sourceCopy, copies, false, false, null, receivedAt);
             } catch (Exception ex) {
                 log.warn("Auto-repost batch evaluation failed for source {}: {}",
                         sourceCopy.path("username").asText(""), ex.getMessage());
@@ -3272,13 +2883,7 @@ public class AutoRepostService {
     }
 
     public void enqueue(ObjectNode source, ObjectNode material) {
-        if (!isAutoRepostRuntimeEnabled()) return;
-        long nowMs = clock.millis();
-        if (!SourceCollector.isUnlimitedAutoRepost(source) && isInAutoRepostQuietWindow(nowMs)) {
-            scheduleQuietWindowEndWakeup(nowMs);
-            return;
-        }
-        if (source == null || material == null) return;
+        if (material == null) return;
         enqueueAuthorBatch(source, List.of(material));
     }
 
@@ -3309,11 +2914,10 @@ public class AutoRepostService {
         }
         final long scheduledFor = fireAt;
         try {
-            deferredScheduler.schedule(() -> {
-                nextPatrolWakeupAtMs.compareAndSet(scheduledFor, 0L);
+            patrolScheduler.schedule(() -> {
+                if (!nextPatrolWakeupAtMs.compareAndSet(scheduledFor, 0L)) return;
                 executor.submit(() -> {
                     try {
-                        recheckDeferredCooldownCandidates();
                         runOwnerIdleRepostPatrol();
                     } catch (Exception ex) {
                         log.warn("Scheduled interval auto-send wakeup failed: {}", ex.getMessage());
@@ -3397,94 +3001,6 @@ public class AutoRepostService {
         }
     }
 
-    private void scheduleDeferredCdWakeup(String sourceId, long readyAtMs, long nowMs) {
-        if (sourceId == null || sourceId.isBlank() || readyAtMs <= 0L) return;
-        deferredSourceReadyAtMs.merge(sourceId, readyAtMs, Math::max);
-        long delayMs = Math.max(1_000L, readyAtMs - nowMs + 1_000L);
-        try {
-            deferredScheduler.schedule(() -> executor.submit(this::recheckDeferredCooldownCandidates),
-                    delayMs, java.util.concurrent.TimeUnit.MILLISECONDS);
-        } catch (java.util.concurrent.RejectedExecutionException ignored) { }
-    }
-
-    void recheckDeferredCooldownCandidates() {
-        if (!isAutoRepostRuntimeEnabled()) return;
-        long now = clock.millis();
-        reconcileAutoRepostBacklog(now);
-        if (isInAutoRepostQuietWindow(now)) {
-            if (!deferredSourceReadyAtMs.isEmpty()) {
-                long nextWakeMs = com.xops.hub.config.XOpsProperties.nextQuietWindowEndEpochMs(
-                        now, AssistantRetention.ZONE, quietStartHour(), quietEndHour());
-                long delayMs = Math.max(1_000L, nextWakeMs - now);
-                try {
-                    deferredScheduler.schedule(() -> executor.submit(this::recheckDeferredCooldownCandidates),
-                            delayMs, java.util.concurrent.TimeUnit.MILLISECONDS);
-                } catch (java.util.concurrent.RejectedExecutionException ignored) { }
-            }
-            return;
-        }
-        long budgetResetAt = XPublishClient.nextTweetPublishBudgetResetEpochMs(publishClient);
-        if (budgetResetAt > now) {
-            if (budgetResetAt != Long.MAX_VALUE) {
-                long delayMs = Math.max(1_000L, budgetResetAt - now + 1_500L);
-                try {
-                    deferredScheduler.schedule(() -> executor.submit(this::recheckDeferredCooldownCandidates),
-                            delayMs, java.util.concurrent.TimeUnit.MILLISECONDS);
-                } catch (java.util.concurrent.RejectedExecutionException ignored) { }
-            }
-            return;
-        }
-        List<String> readySourceIds = new ArrayList<>();
-        for (var entry : deferredSourceReadyAtMs.entrySet()) {
-            if (now >= entry.getValue()) {
-                readySourceIds.add(entry.getKey());
-            }
-        }
-        // Also scan persisted deferred records in auto_repost so deferred items survive restarts
-        List<ObjectNode> sourcesToRecheck = store.tx(tx -> {
-            java.util.Set<String> targetIds = new java.util.LinkedHashSet<>(readySourceIds);
-            for (ObjectNode rec : tx.all("auto_repost")) {
-                if (!rec.path("deferredPendingEval").asBoolean(false)) continue;
-                long untilMs = rec.path("deferredUntilMs").asLong(0L);
-                if (untilMs > 0L && now >= untilMs) {
-                    String aid = rec.path("authorId").asText("").strip();
-                    if (!aid.isBlank() && now >= deferredSourceReadyAtMs.getOrDefault(aid, 0L)) targetIds.add(aid);
-                }
-            }
-            List<ObjectNode> found = new ArrayList<>();
-            for (String sid : targetIds) {
-                ObjectNode s = tx.get("source", sid);
-                if (s != null && "ACTIVE".equals(s.path("status").asText(""))
-                        && s.path("autoRepostEnabled").asBoolean(false)) {
-                    found.add(s.deepCopy());
-                } else {
-                    deferredSourceReadyAtMs.remove(sid);
-                }
-            }
-            return found;
-        });
-
-        for (ObjectNode src : sourcesToRecheck) {
-            String sid = src.path("authorId").asText(src.path("id").asText(""));
-            deferredSourceReadyAtMs.remove(sid);
-            List<ObjectNode> eligibleMaterials = store.tx(tx -> {
-                List<ObjectNode> list = new ArrayList<>();
-                for (ObjectNode m : tx.rewriteWindow(sid, "", now - MAX_FRESHNESS_AGE_MS, now)) {
-                    ObjectNode rec = tx.get("auto_repost", m.path("id").asText(""));
-                    if (rec == null || (rec.path("deferredPendingEval").asBoolean(false)
-                            && now >= rec.path("deferredUntilMs").asLong(0L))) {
-                        list.add(m.deepCopy());
-                    }
-                }
-                list.sort(Comparator.comparingLong((ObjectNode m) -> m.path("publishedAt").asLong(0L)).reversed());
-                return list.stream().limit(8).toList();
-            });
-            if (!eligibleMaterials.isEmpty()) {
-                processAuthorBatchInternal(src, eligibleMaterials, false, false, true, null);
-            }
-        }
-    }
-
     @org.springframework.scheduling.annotation.Scheduled(
             fixedDelayString = "${xops.auto-repost-patrol-ms:1800000}",
             initialDelayString = "${xops.auto-repost-patrol-initial-delay-ms:60000}"
@@ -3516,7 +3032,6 @@ public class AutoRepostService {
             return object().put("status", "LOCAL_DISABLED");
         }
         long nowMs = clock.millis();
-        reconcileAutoRepostBacklog(nowMs);
         if (isInAutoRepostQuietWindow(nowMs)) {
             scheduleQuietWindowEndWakeup(nowMs);
             return object()
@@ -3525,11 +3040,8 @@ public class AutoRepostService {
                     .put("quietEndHour", quietEndHour())
                     .put("reason", quietWindowReason());
         }
-        long publishBudgetResetAt = XPublishClient.nextTweetPublishBudgetResetEpochMs(publishClient);
+        long publishBudgetResetAt = observePublishBudget();
         if (publishBudgetResetAt > nowMs) {
-            if (publishBudgetResetAt != Long.MAX_VALUE) {
-                schedulePatrolWakeupAt(publishBudgetResetAt + 1_500L, nowMs);
-            }
             return object()
                     .put("status", "BUDGET_DEFERRED")
                     .put("retryAt", publishBudgetResetAt == Long.MAX_VALUE ? 0L : publishBudgetResetAt)
@@ -3754,7 +3266,7 @@ public class AutoRepostService {
     }
 
     private boolean hasGlobalDispatchHalt(List<ObjectNode> attemptedCandidates) {
-        if (XPublishClient.nextTweetPublishBudgetResetEpochMs(publishClient) > clock.millis()) {
+        if (observePublishBudget() > clock.millis()) {
             return true;
         }
         Set<String> attemptedIds = new java.util.HashSet<>();
@@ -3766,22 +3278,11 @@ public class AutoRepostService {
             }
         }
         return store.tx(tx -> {
-            int pendingRetries = 0;
-            for (ObjectNode rec : tx.all("auto_repost")) {
-                if (isActivePendingAutoRetry(rec)) {
-                    pendingRetries++;
-                }
-            }
-            if (pendingRetries >= MAX_PENDING_AUTO_REPOST_RETRIES) {
-                return true;
-            }
             for (String cid : attemptedIds) {
                 ObjectNode rec = tx.get("auto_repost", cid);
                 if (rec == null) continue;
                 String st = rec.path("status").asText("");
-                if (Set.of("AUTH_REQUIRED", "UNCERTAIN").contains(st)
-                        || rec.path("budgetDeferred").asBoolean(false)
-                        || isActivePendingAutoRetry(rec)) {
+                if (Set.of("AUTH_REQUIRED", "UNCERTAIN").contains(st)) {
                     return true;
                 }
             }
@@ -3791,22 +3292,19 @@ public class AutoRepostService {
 
     private ObjectNode tryPatrolRepostSources(List<ObjectNode> unlockedSources, String checkedOwnerId, long latestOwnerAt, int jitterMinutes) {
         if (unlockedSources == null || unlockedSources.isEmpty()) return null;
-        reconcileAutoRepostBacklog(clock.millis());
-        if (XPublishClient.nextTweetPublishBudgetResetEpochMs(publishClient) > clock.millis()
-                || countPendingAutoRepostRetries() >= MAX_PENDING_AUTO_REPOST_RETRIES) {
+        if (observePublishBudget() > clock.millis()) {
             return null;
         }
         // Pass 1: Prefer newly published content within the configured max-age or 48h freshness window
         for (ObjectNode source : unlockedSources) {
-            if (XPublishClient.nextTweetPublishBudgetResetEpochMs(publishClient) > clock.millis()
-                    || countPendingAutoRepostRetries() >= MAX_PENDING_AUTO_REPOST_RETRIES) {
+            if (observePublishBudget() > clock.millis()) {
                 return null;
             }
             long effectiveMaxAgeMs = SourceCollector.resolveEffectiveMaxAgeMs(source);
             long pass1WindowMs = effectiveMaxAgeMs > 0L ? effectiveMaxAgeMs : PATROL_MAX_FRESHNESS_AGE_MS;
             List<ObjectNode> freshCandidates = loadRepostCandidatesForWindow(source, pass1WindowMs, false);
             if (freshCandidates.isEmpty()) continue;
-            String publishedMaterialId = processAuthorBatchInternal(source, freshCandidates, true, false, false, checkedOwnerId);
+            String publishedMaterialId = processAuthorBatchInternal(source, freshCandidates, true, false, checkedOwnerId, clock.millis());
             if (publishedMaterialId != null && !publishedMaterialId.isBlank()) {
                 return object()
                         .put("status", recordedDispatchStatus("auto_repost", publishedMaterialId))
@@ -3826,13 +3324,12 @@ public class AutoRepostService {
             if (SourceCollector.resolveEffectiveMaxAgeMs(source) > 0L) {
                 continue;
             }
-            if (XPublishClient.nextTweetPublishBudgetResetEpochMs(publishClient) > clock.millis()
-                    || countPendingAutoRepostRetries() >= MAX_PENDING_AUTO_REPOST_RETRIES) {
+            if (observePublishBudget() > clock.millis()) {
                 return null;
             }
             List<ObjectNode> recentCandidates = loadRepostCandidatesForWindow(source, RECENT_REPOST_FALLBACK_MAX_AGE_MS, true);
             if (recentCandidates.isEmpty()) continue;
-            String publishedMaterialId = processAuthorBatchInternal(source, recentCandidates, true, true, false, checkedOwnerId);
+            String publishedMaterialId = processAuthorBatchInternal(source, recentCandidates, true, true, checkedOwnerId, clock.millis());
             if (publishedMaterialId != null && !publishedMaterialId.isBlank()) {
                 return object()
                         .put("status", recordedDispatchStatus("auto_repost", publishedMaterialId))
@@ -3851,18 +3348,18 @@ public class AutoRepostService {
     }
 
     private List<ObjectNode> loadRepostCandidatesForWindow(ObjectNode source, long windowMs, boolean recentArchiveFallback) {
-        List<ObjectNode> synced = null;
-        if (sources != null) {
-            synced = recentArchiveFallback
-                    ? sources.syncSourceMaterialsForRecentRepost(source, windowMs)
-                    : sources.syncSourceMaterialsForPatrol(source, windowMs);
-        }
-        if (synced != null && !synced.isEmpty()) {
-            return synced;
-        }
+        List<ObjectNode> fetched;
+        if (sources == null) fetched = List.of();
+        else if (recentArchiveFallback) fetched = sources.syncSourceMaterialsForRecentRepost(source, windowMs);
+        else fetched = sources.syncSourceMaterialsForPatrol(source, windowMs);
         String aid = source.path("authorId").asText(source.path("id").asText("")).strip();
-        long scanNow = clock.millis();
-        return store.tx(tx -> SourceCollector.storedRepostCandidates(tx, aid, scanNow, windowMs));
+        long now = clock.millis();
+        return store.tx(tx -> {
+            List<ObjectNode> candidates = fetched == null || fetched.isEmpty()
+                    ? SourceCollector.storedRepostCandidates(tx, aid, now, windowMs) : fetched;
+            return candidates.stream().filter(m -> SourceCollector.canEvaluateAutomaticQuote(
+                    tx.get("auto_repost", m.path("id").asText()), source)).toList();
+        });
     }
 
     void processCandidate(ObjectNode sourceSnapshot, ObjectNode materialSnapshot) {
@@ -3871,18 +3368,16 @@ public class AutoRepostService {
     }
 
     void processAuthorBatch(ObjectNode sourceSnapshot, List<ObjectNode> materialSnapshots) {
-        processAuthorBatchInternal(sourceSnapshot, materialSnapshots, false, false, false, null);
+        processAuthorBatchInternal(sourceSnapshot, materialSnapshots, false, false, null, clock.millis());
     }
 
     private String processAuthorBatchInternal(ObjectNode sourceSnapshot, List<ObjectNode> materialSnapshots,
-            boolean patrolMode, boolean recentArchiveFallback, boolean cooldownWakeup, String patrolOwnerId) {
+            boolean patrolMode, boolean recentArchiveFallback, String patrolOwnerId, long receivedAt) {
         if (sourceSnapshot == null || materialSnapshots == null || materialSnapshots.isEmpty()) return "";
         long now = clock.millis();
         boolean requestedUnlimited = !patrolMode && !recentArchiveFallback
                 && SourceCollector.isUnlimitedAutoRepost(sourceSnapshot);
-        if (!requestedUnlimited && isInAutoRepostQuietWindow(now)) {
-            return "";
-        }
+        boolean quiet = isInAutoRepostQuietWindow(receivedAt) || isInAutoRepostQuietWindow(now);
         long snapshotEffectiveMaxAgeMs = SourceCollector.resolveEffectiveMaxAgeMs(sourceSnapshot);
         long maxAgeMs = snapshotEffectiveMaxAgeMs > 0L
                 ? snapshotEffectiveMaxAgeMs
@@ -3900,15 +3395,13 @@ public class AutoRepostService {
             String combinedText = AssistantTopics.text(m);
             if (combinedText.isBlank() || combinedText.codePointCount(0, combinedText.length()) < 10) continue;
             long pubAt = m.path("publishedAt").asLong(0L);
-            if (pubAt <= 0L || now - pubAt > maxAgeMs) continue;
+            if (pubAt <= 0L || pubAt < automaticQuotesStartedAt || now - pubAt > maxAgeMs) continue;
             filtered.add(m);
         }
         if (filtered.isEmpty()) return "";
 
-        boolean checkTimeline = !requestedUnlimited && (!patrolMode || cooldownWakeup || store.tx(tx -> filtered.stream()
-                .map(m -> tx.get("auto_repost", m.path("id").asText()))
-                .anyMatch(r -> r != null && r.path("deferredPendingEval").asBoolean()
-                        && (patrolMode || clock.millis() >= r.path("deferredUntilMs").asLong()))));
+        boolean budgetBlocked = observePublishBudget() > now;
+        boolean checkTimeline = !requestedUnlimited && !patrolMode && !quiet && !budgetBlocked;
         String targetSourceId = sourceSnapshot.path("authorId").asText(sourceSnapshot.path("id").asText(""));
         ObjectNode checkedOwner = checkTimeline ? store.tx(tx -> {
             ObjectNode source = tx.get("source", targetSourceId);
@@ -3917,16 +3410,9 @@ public class AutoRepostService {
                     || filtered.stream().noneMatch(m -> SourceCollector.belongsToSource(m, targetSourceId))) return null;
             return tx.ownerBinding();
         }) : null;
-        if (checkTimeline) {
-            if (checkedOwner == null) return "";
-            String ownerId = checkedOwner.path("accountId").asText();
-            String username = checkedOwner.path("username").asText("").replaceFirst("^@+", "");
-            if (refreshOwnerTimeline(ownerId, username) < 0L) {
-                long checkAt = clock.millis();
-                scheduleDeferredCdWakeup(targetSourceId, checkAt + PaidCapabilityGate.RETRY_INTERVAL_MS, checkAt);
-                return "";
-            }
-        }
+        if (checkTimeline && checkedOwner == null) return "";
+        boolean timelineUnavailable = checkedOwner != null && refreshOwnerTimeline(checkedOwner.path("accountId").asText(),
+                checkedOwner.path("username").asText("").replaceFirst("^@+", "")) < 0L;
 
         record ClaimedItem(String materialId, String topicId, ObjectNode material) { }
         record BatchClaimContext(
@@ -3937,10 +3423,8 @@ public class AutoRepostService {
                 String styleProfile,
                 String preferencesText,
                 String postPolishPrompt,
-                DualCooldown deferredCd,
-                String deferredSourceId,
                 boolean onlyDirectPassAllowed,
-                boolean deferToScheduledRewriteTurn,
+                boolean preferRewrite,
                 boolean unlimitedMode
         ) { }
 
@@ -3961,16 +3445,12 @@ public class AutoRepostService {
             }
             boolean unlimitedMode = !patrolMode && !recentArchiveFallback
                     && SourceCollector.isUnlimitedAutoRepost(liveSource);
-            if (!unlimitedMode && isInAutoRepostQuietWindow(now)) {
-                return null;
-            }
             long enabledAt = unlimitedMode
                     ? SourceCollector.resolveUnlimitedCutoffMs(liveSource)
                     : liveSource.path("autoRepostEnabledAt").asLong(0L);
             long liveConfiguredMaxAgeMs = SourceCollector.resolveConfiguredMaxAgeMs(liveSource);
             long liveEffectiveMaxAgeMs = SourceCollector.resolveEffectiveMaxAgeMs(liveSource);
             long effectiveMaxAgeMs = liveEffectiveMaxAgeMs > 0L ? liveEffectiveMaxAgeMs : maxAgeMs;
-            long ruleUpdatedAt = liveSource.path("autoRepostRuleUpdatedAt").asLong(0L);
             String ownerAccountId = owner.path("accountId").asText("");
             String ownerUsername = owner.path("username").asText("i");
             String candidateAuthorId = liveSource.path("authorId").asText(sourceId);
@@ -3982,34 +3462,18 @@ public class AutoRepostService {
                 long pubAt = snapMat.path("publishedAt").asLong(0L);
                 if (liveConfiguredMaxAgeMs <= 0L && !patrolMode && !recentArchiveFallback && enabledAt > 0L && pubAt < enabledAt) continue;
                 ObjectNode existingRec = tx.get("auto_repost", mid);
-                if (existingRec != null) {
-                    if (!repostAuthorized(tx, existingRec, ownerAccountId)) continue;
-                    if (existingRec.path("autoRetryAt").asLong() > 0L) continue;
-                    String recStatus = existingRec.path("status").asText("");
-                    boolean ruleReeval = "SKIPPED".equals(recStatus) && ruleUpdatedAt > existingRec.path("evaluatedAt").asLong(0L);
-                    if (patrolMode || recentArchiveFallback) {
-                        boolean patrolRetryable = Set.of(
-                                "SKIPPED_COOLDOWN", "SKIPPED_AUTHOR_COOLDOWN", "SKIPPED_QUIET_HOURS", "JUDGE_FAILED"
-                        ).contains(recStatus);
-                        if (!patrolRetryable && !ruleReeval && !correctedQuoteVerdict(existingRec)) continue;
-                    } else {
-                        boolean canUnlockDeferred = existingRec.path("deferredPendingEval").asBoolean(false)
-                                && now >= existingRec.path("deferredUntilMs").asLong(0L);
-                        if (!canUnlockDeferred && !ruleReeval && !correctedQuoteVerdict(existingRec)) continue;
-                    }
-                }
+                if (!SourceCollector.canEvaluateAutomaticQuote(existingRec, liveSource)
+                        || (existingRec != null && !repostAuthorized(tx, existingRec, ownerAccountId))) continue;
                 ObjectNode liveMat = tx.rewriteMaterial(mid, clock.millis());
                 if (!SourceCollector.belongsToSource(snapMat, sourceId) || !SourceCollector.belongsToSource(liveMat, sourceId)
                         || !tx.retainedMaterialAuthorMatches(mid, sourceId)) continue;
                 long livePublishedAt = liveMat.path("publishedAt").asLong();
-                if (livePublishedAt <= 0 || livePublishedAt > clock.millis() || clock.millis() - livePublishedAt > effectiveMaxAgeMs) continue;
+                if (livePublishedAt <= 0 || livePublishedAt > now || now - livePublishedAt > effectiveMaxAgeMs
+                        || livePublishedAt < automaticQuoteCutoff(liveSource, ownerAccountId)) continue;
                 String topicId = tx.publicationTopic(liveMat, mid);
                 ObjectNode prior = repostConflict(tx, mid, topicId);
                 if (prior != null) {
-                    if ("PUBLISHED".equals(prior.path("status").asText())) {
-                        tx.put("auto_repost", mid, baseRecord(liveSource, liveMat, topicId, now, ownerAccountId)
-                                .put("status","SKIPPED_DUPLICATE").put("reason","该素材或选题已有发布回执"));
-                    }
+                    saveRepostConflict(tx, mid, baseRecord(liveSource, liveMat, topicId, now, ownerAccountId), prior);
                     continue;
                 }
                 eligible.add(new ClaimedItem(mid, topicId, liveMat));
@@ -4019,25 +3483,22 @@ public class AutoRepostService {
             }
             if (eligible.isEmpty()) return null;
 
-            long publishBudgetResetAt = XPublishClient.nextTweetPublishBudgetResetEpochMs(publishClient);
-            if (unlimitedMode) {
-                if (publishBudgetResetAt > now) {
-                    if (publishBudgetResetAt != Long.MAX_VALUE) {
-                        for (ClaimedItem item : eligible) {
-                            tx.put("auto_repost", item.materialId(), baseRecord(liveSource, item.material(), item.topicId(), now, ownerAccountId)
-                                    .put("status", "SKIPPED_COOLDOWN")
-                                    .put("unlimitedMode", true)
-                                    .put("deferredPendingEval", true)
-                                    .put("deferredUntilMs", publishBudgetResetAt)
-                                    .put("reason", UpstreamBudgetGuard.BUDGET_REACHED_MESSAGE));
-                        }
-                        long remMin = Math.max(1L, (publishBudgetResetAt - now + 59_999L) / 60_000L);
-                        return new BatchClaimContext(ownerAccountId, ownerUsername, liveSource, List.of(),
-                                "", "", "", new DualCooldown(true, 0, remMin, remMin, publishBudgetResetAt, false, 0L, 0L),
-                                sourceId, false, false, true);
-                    }
-                    return null;
+            if (!unlimitedMode && quiet) {
+                for (ClaimedItem item : eligible) {
+                    tx.put("auto_repost", item.materialId(), baseRecord(liveSource, item.material(), item.topicId(), now, ownerAccountId)
+                            .put("status", "SKIPPED_QUIET_HOURS").put("reason", quietWindowReason()));
                 }
+                return null;
+            }
+            if (timelineUnavailable || budgetBlocked) {
+                String error = budgetBlocked ? UpstreamBudgetGuard.BUDGET_REACHED_MESSAGE : "无法核实发布账号的最新发帖时间";
+                for (ClaimedItem item : eligible) {
+                    tx.put("auto_repost", item.materialId(), baseRecord(liveSource, item.material(), item.topicId(), now, ownerAccountId)
+                            .put("status", "FAILED").put("unlimitedMode", unlimitedMode).put("error", error));
+                }
+                return null;
+            }
+            if (unlimitedMode) {
                 for (ClaimedItem item : eligible) {
                     tx.put("auto_repost", item.materialId(), baseRecord(liveSource, item.material(), item.topicId(), now, ownerAccountId)
                             .put("status", "EVALUATING")
@@ -4045,8 +3506,7 @@ public class AutoRepostService {
                             .put("quoteSourceFingerprint", quoteSourceFingerprint(item.material()))
                             .put("quoteAuthorFollowers", quoteAuthorFollowers(liveSource, item.material()))
                             .put("strictSixteenHourAuthorLock", false)
-                            .put("candidateWindowMs", effectiveMaxAgeMs)
-                            .put("deferredPendingEval", false));
+                            .put("candidateWindowMs", effectiveMaxAgeMs));
                 }
                 ObjectNode prefs = AssistantWorkflow.preferences(tx);
                 String polishPrompt = AssistantWorkflow.isPostPolishEnabled(settings)
@@ -4060,8 +3520,6 @@ public class AutoRepostService {
                         composeOwnerQuoteVoiceProfile(tx),
                         prefs.path("text").asText(""),
                         polishPrompt,
-                        null,
-                        sourceId,
                         false,
                         false,
                         true
@@ -4075,30 +3533,9 @@ public class AutoRepostService {
             DualCooldown dualCd = computeLiveDualCooldown(
                     tx, settings, ownerAccountId, ownerUsername, candidateAuthorId, candidateUsername, "", now);
             if (dualCd.globalCdActive()) {
-                long wakeAtMs = dualCd.globalReadyAtMs();
                 for (ClaimedItem item : eligible) {
                     tx.put("auto_repost", item.materialId(), baseRecord(liveSource, item.material(), item.topicId(), now, ownerAccountId)
-                            .put("status", "SKIPPED_COOLDOWN")
-                            .put("deferredPendingEval", true)
-                            .put("deferredUntilMs", wakeAtMs)
-                            .put("reason", dualCd.blockingReasonText()));
-                }
-                return new BatchClaimContext(ownerAccountId, ownerUsername, liveSource, List.of(),
-                        "", "", "", dualCd, sourceId, false, false, false);
-            }
-            if (publishBudgetResetAt > now) {
-                if (!patrolMode && !recentArchiveFallback && publishBudgetResetAt != Long.MAX_VALUE) {
-                    for (ClaimedItem item : eligible) {
-                        tx.put("auto_repost", item.materialId(), baseRecord(liveSource, item.material(), item.topicId(), now, ownerAccountId)
-                                .put("status", "SKIPPED_COOLDOWN")
-                                .put("deferredPendingEval", true)
-                                .put("deferredUntilMs", publishBudgetResetAt)
-                                .put("reason", UpstreamBudgetGuard.BUDGET_REACHED_MESSAGE));
-                    }
-                    long remMin = Math.max(1L, (publishBudgetResetAt - now + 59_999L) / 60_000L);
-                    return new BatchClaimContext(ownerAccountId, ownerUsername, liveSource, List.of(),
-                            "", "", "", new DualCooldown(true, 0, remMin, remMin, publishBudgetResetAt, false, 0L, 0L),
-                            sourceId, false, false, false);
+                            .put("status", "SKIPPED_COOLDOWN").put("reason", dualCd.blockingReasonText()));
                 }
                 return null;
             }
@@ -4112,19 +3549,8 @@ public class AutoRepostService {
                     List<AutoPublishMode> lastModes = collectRecentAutoPublishModesNewestFirst(tx, 2);
                     AutoPublishOrderDecision liveOrder = resolveNextAutoPublishOrder(lastModes, this.randomDrawSupplier);
                     if (liveOrder.primaryMode() == AutoPublishMode.REWRITE) {
-                        long nextGap = resolveOwnerTweetRequiredGapMs(now);
-                        String deferReason = liveOrder.forcedByTwoStreak()
-                                ? "已连续 2 次自动引用转发，本轮直接切换执行洗稿发送"
-                                : "本轮随机抽中双数（洗稿发送），优先执行洗稿发送";
-                        for (ClaimedItem item : eligible) {
-                            tx.put("auto_repost", item.materialId(), baseRecord(liveSource, item.material(), item.topicId(), now, ownerAccountId)
-                                    .put("status", "SKIPPED_COOLDOWN")
-                                    .put("deferredPendingEval", true)
-                                    .put("deferredUntilMs", now + nextGap)
-                                    .put("reason", deferReason));
-                        }
-                        return new BatchClaimContext(ownerAccountId, ownerUsername, liveSource, List.of(),
-                                "", "", "", null, sourceId, false, true, false);
+                        return new BatchClaimContext(ownerAccountId, ownerUsername, liveSource, eligible,
+                                "", "", "", false, true, false);
                     }
                 }
             }
@@ -4133,7 +3559,6 @@ public class AutoRepostService {
                 for (ClaimedItem item : eligible) {
                     tx.put("auto_repost", item.materialId(), baseRecord(liveSource, item.material(), item.topicId(), now, ownerAccountId)
                             .put("status", "SKIPPED_LIMIT")
-                            .put("deferredPendingEval", false)
                             .put("reason", "已达当日自动引用转发保护上限（" + dailyLimit + " 条）"));
                 }
                 return null;
@@ -4152,7 +3577,6 @@ public class AutoRepostService {
                     } else {
                         tx.put("auto_repost", item.materialId(), baseRecord(liveSource, item.material(), item.topicId(), now, ownerAccountId)
                                 .put("status", "SKIPPED_AUTHOR_COOLDOWN")
-                                .put("deferredPendingEval", false)
                                 .put("reason", dualCd.blockingReasonText()));
                     }
                 }
@@ -4167,8 +3591,7 @@ public class AutoRepostService {
                         .put("quoteSourceFingerprint", quoteSourceFingerprint(item.material()))
                         .put("quoteAuthorFollowers", quoteAuthorFollowers(liveSource, item.material()))
                         .put("strictSixteenHourAuthorLock", patrolMode || recentArchiveFallback)
-                        .put("candidateWindowMs", effectiveMaxAgeMs)
-                        .put("deferredPendingEval", false));
+                        .put("candidateWindowMs", effectiveMaxAgeMs));
             }
             ObjectNode prefs = AssistantWorkflow.preferences(tx);
             String polishPrompt = AssistantWorkflow.isPostPolishEnabled(settings)
@@ -4182,8 +3605,6 @@ public class AutoRepostService {
                     composeOwnerQuoteVoiceProfile(tx),
                     prefs.path("text").asText(""),
                     polishPrompt,
-                    null,
-                    sourceId,
                     dualCd.authorCdActive(),
                     false,
                     false
@@ -4191,8 +3612,7 @@ public class AutoRepostService {
         });
 
         if (ctx == null) return "";
-        if (ctx.deferToScheduledRewriteTurn()) {
-            scheduleDeferredCdWakeup(ctx.deferredSourceId(), now + resolveOwnerTweetRequiredGapMs(now), now);
+        if (ctx.preferRewrite()) {
             // Execute a rewrite turn immediately while the global time lock is free; if no rewrite candidate is eligible,
             // fall back to patrol repost so the open slot is never wasted.
             List<ObjectNode> rewriteSources = store.tx(tx -> tx.all("source").stream()
@@ -4201,12 +3621,18 @@ public class AutoRepostService {
                     .toList());
             ObjectNode rwDone = tryPatrolRewriteSources(rewriteSources, ctx.ownerId(), ctx.ownerUsername(), 0L, 0);
             if (rwDone == null) {
-                processAuthorBatchInternal(sourceSnapshot, materialSnapshots, true, false, false, ctx.ownerId());
+                processAuthorBatchInternal(sourceSnapshot, materialSnapshots, true, false, ctx.ownerId(), receivedAt);
+            } else {
+                store.tx(tx -> {
+                    for (ClaimedItem item : ctx.claimedItems()) {
+                        if (tx.get("auto_repost", item.materialId()) == null) {
+                            tx.put("auto_repost", item.materialId(), baseRecord(ctx.source(), item.material(), item.topicId(), now, ctx.ownerId())
+                                    .put("status", "SKIPPED_COOLDOWN").put("reason", "本轮已优先执行自动洗稿"));
+                        }
+                    }
+                    return null;
+                });
             }
-            return "";
-        }
-        if (ctx.deferredCd() != null && ctx.deferredCd().globalCdActive()) {
-            scheduleDeferredCdWakeup(ctx.deferredSourceId(), ctx.deferredCd().globalReadyAtMs(), now);
             return "";
         }
         if (ctx.claimedItems().isEmpty()) return "";
@@ -4219,30 +3645,17 @@ public class AutoRepostService {
             String lastDispatchedId = "";
             for (int i = 0; i < ordered.size(); i++) {
                 ClaimedItem item = ordered.get(i);
-                long budgetReset = XPublishClient.nextTweetPublishBudgetResetEpochMs(publishClient);
+                long budgetReset = observePublishBudget();
                 if (budgetReset > clock.millis()) {
-                    long budgetUntil = budgetReset == Long.MAX_VALUE ? 0L : budgetReset;
                     List<ClaimedItem> remaining = ordered.subList(i, ordered.size());
                     store.tx(tx -> {
                         for (ClaimedItem rem : remaining) {
                             ObjectNode rec = authorizedRepostAtStage(tx, rem.materialId(), ctx.ownerId(), "EVALUATING");
-                            if (rec != null) {
-                                ObjectNode next = rec.deepCopy()
-                                        .put("status", budgetUntil > 0L ? "SKIPPED_COOLDOWN" : "FAILED")
-                                        .put("reason", UpstreamBudgetGuard.BUDGET_REACHED_MESSAGE);
-                                if (budgetUntil > 0L) {
-                                    next.put("deferredPendingEval", true).put("deferredUntilMs", budgetUntil);
-                                } else {
-                                    next.put("deferredPendingEval", false).put("error", UpstreamBudgetGuard.BUDGET_REACHED_MESSAGE);
-                                }
-                                tx.put("auto_repost", rem.materialId(), next);
-                            }
+                            if (rec != null) tx.put("auto_repost", rem.materialId(), rec
+                                    .put("status", "FAILED").put("error", UpstreamBudgetGuard.BUDGET_REACHED_MESSAGE));
                         }
                         return null;
                     });
-                    if (budgetUntil > 0L) {
-                        scheduleDeferredCdWakeup(ctx.deferredSourceId(), budgetUntil, clock.millis());
-                    }
                     break;
                 }
                 evaluateAndPublish(
@@ -4256,7 +3669,7 @@ public class AutoRepostService {
                         ctx.preferencesText(),
                         clock.millis(),
                         false,
-                        false,
+                        true,
                         false,
                         true
                 );
@@ -4367,8 +3780,6 @@ public class AutoRepostService {
         String winnerId = batchRes.selectedMaterialId();
         ClaimedItem winnerItem = null;
         PiAgentViralJudge.ViralJudgment winnerJudgment = null;
-        long nextGlobalGapUntilMs = evaluatedAt + resolveOwnerTweetRequiredGapMs(evaluatedAt);
-        boolean deferredExtraDirectPass = false;
         for (ClaimedItem item : ctx.claimedItems()) {
             PiAgentViralJudge.ViralJudgment j = batchRes.byMaterialId().get(item.materialId());
             if (!winnerId.isBlank() && winnerId.equals(item.materialId()) && j != null && j.shouldRepost()) {
@@ -4380,9 +3791,6 @@ public class AutoRepostService {
                         && j.viralScore() >= minScore && j.accountFit() && j.credibility() >= 60 && j.factScore() >= 55));
                 boolean extraQualifying = !winnerId.isBlank() && itemItselfQualifies
                         && (!ctx.onlyDirectPassAllowed() || (j != null && PiAgentViralJudge.isDirectPassCategory(j.category())));
-                if (extraQualifying) {
-                    deferredExtraDirectPass = true;
-                }
                 store.tx(tx -> {
                     ObjectNode rec = authorizedRepostAtStage(tx, item.materialId(), ctx.ownerId(), "EVALUATING");
                     if (rec != null) {
@@ -4390,29 +3798,21 @@ public class AutoRepostService {
                         if (extraQualifying) {
                             tx.put("auto_repost", item.materialId(), next
                                     .put("status", "SKIPPED_COOLDOWN")
-                                    .put("deferredPendingEval", true)
-                                    .put("deferredUntilMs", nextGlobalGapUntilMs)
-                                    .put("reason", "同批已有优选推文先行发送，待该账号 16h 锁及全局时间锁解除后继续发送"));
+                                    .put("reason", "本批已选中另一条推文"));
                         } else if (ctx.onlyDirectPassAllowed()
                                 && (j == null || !PiAgentViralJudge.isDirectPassCategory(j.category()))) {
                             tx.put("auto_repost", item.materialId(), next
                                     .put("status", "SKIPPED_AUTHOR_COOLDOWN")
-                                    .put("deferredPendingEval", false)
                                     .put("reason", "16 小时内已转发过该作者（仅模型发布/功能更新/额度重置直通豁免）"));
                         } else {
                             tx.put("auto_repost", item.materialId(), next
-                                    .put("status", "SKIPPED")
-                                    .put("deferredPendingEval", false));
+                                    .put("status", "SKIPPED"));
                         }
                     }
                     return null;
                 });
             }
         }
-        if (deferredExtraDirectPass) {
-            scheduleDeferredCdWakeup(ctx.deferredSourceId(), nextGlobalGapUntilMs, evaluatedAt);
-        }
-
         if (winnerItem != null && winnerJudgment != null) {
             String commentText = buildCommentText(useTemplate, ctx.source(), winnerItem.material(), winnerJudgment);
             if (commentText.isBlank()) {
@@ -4597,7 +3997,6 @@ public class AutoRepostService {
                 }
                 return null;
             });
-            if (paidGate != null) paidGate.discardRetry("auto-repost:" + materialId);
             return;
         }
 
@@ -4610,20 +4009,17 @@ public class AutoRepostService {
                     if (!unlimitedMode && onlyDirectPassAllowed && !PiAgentViralJudge.isDirectPassCategory(judgment.category())) {
                         tx.put("auto_repost", materialId, next
                                 .put("status", "SKIPPED_AUTHOR_COOLDOWN")
-                                .put("deferredPendingEval", false)
                                 .put("reason", "16 小时内已转发过该作者（仅模型发布/功能更新/额度重置直通豁免）"));
                     } else {
                         if (unlimitedMode && next.path("reason").asText("").isBlank()) {
                             next.put("reason", "未命中发布、版本更新或重大通知条件");
                         }
                         tx.put("auto_repost", materialId, next
-                                .put("status", "SKIPPED")
-                                .put("deferredPendingEval", false));
+                                .put("status", "SKIPPED"));
                     }
                 }
                 return null;
             });
-            if (paidGate != null) paidGate.discardRetry("auto-repost:" + materialId);
             return;
         }
 
@@ -4638,7 +4034,6 @@ public class AutoRepostService {
                 }
                 return null;
             });
-            if (paidGate != null) paidGate.discardRetry("auto-repost:" + materialId);
             return;
         }
 
@@ -4650,7 +4045,7 @@ public class AutoRepostService {
                 commentText,
                 judgment,
                 evaluatedAt,
-                enforceQuietWindow && !unlimitedMode,
+                enforceQuietWindow,
                 !unlimitedMode && strictSixteenHourAuthorLock
         );
     }
@@ -5038,12 +4433,11 @@ public class AutoRepostService {
         if (rec == null || !stage.equals(rec.path("status").asText())) return null;
         if (repostAuthorized(tx, rec, ownerId)) {
             if (matchesEvaluatedQuote(tx, rec, tx.rewriteMaterial(materialId, clock.millis()))) return rec;
-            rec.remove(List.of("automaticRetryRunning", "autoRetryAt", "commentText"));
+            rec.remove("commentText");
             tx.put("auto_repost", materialId, rec.put("status", "JUDGE_FAILED").put("quoteSourceNeedsReview", true)
                     .put("error", "评估后原帖已更正，请重新评估附文"));
             return null;
         }
-        rec.remove(List.of("automaticRetryRunning", "autoRetryAt"));
         tx.put("auto_repost", materialId, rec.put("status", "FAILED").put("error", "原始素材与当前获准自动引用的来源或作者不一致"));
         return null;
     }
@@ -5057,18 +4451,35 @@ public class AutoRepostService {
         row.put("topicId", topic);
         ObjectNode conflict = repostConflict(tx, materialId, topic);
         if (conflict == null) return false;
+        saveRepostConflict(tx, materialId, row, conflict);
+        return true;
+    }
+
+    private void saveRepostConflict(AssistantStore.Tx tx, String materialId, ObjectNode row, ObjectNode conflict) {
         if ("PUBLISHED".equals(conflict.path("status").asText())) {
-            row.remove("autoRetryAt");
             row.put("status", "SKIPPED_DUPLICATE").put("reason", "该素材或选题已有发布回执");
         } else {
-            long checkAt = clock.millis() + PaidCapabilityGate.RETRY_INTERVAL_MS;
-            if (row.path("automaticRetryRunning").asBoolean()) row.put("autoRetryAt", checkAt);
-            else row.put("deferredPendingEval", true).put("deferredUntilMs", checkAt);
-            row.put("status", "SKIPPED_COOLDOWN").put("reason", "同一原帖或选题的发布回执待核实，稍后重查");
+            row.put("status", "SKIPPED_COOLDOWN").put("reason", "同一原帖或选题的发布回执待核实");
         }
-        row.remove("automaticRetryRunning");
         tx.put("auto_repost", materialId, row);
-        return true;
+    }
+
+    private long observePublishBudget() {
+        synchronized (publishBudgetLock) {
+            long resetAt = XPublishClient.nextTweetPublishBudgetResetEpochMs(publishClient);
+            long now = clock.millis();
+            boolean blocked = resetAt > now;
+            if (publishBudgetWasBlocked && !blocked) publishBudgetResumedAt = now;
+            publishBudgetWasBlocked = blocked;
+            return resetAt;
+        }
+    }
+
+    private long automaticQuoteCutoff(ObjectNode source, String ownerId) {
+        if (!source.path("error").asText("").isBlank()) return Long.MAX_VALUE;
+        long readCutoff = sources == null ? 0L : sources.automaticQuoteReadCutoff();
+        long resumedAt = Math.max(Math.max(readCutoff, source.path("autoRepostResumeAt").asLong()), publishBudgetResumedAt);
+        return Math.max(Math.max(automaticQuotesStartedAt, resumedAt), oauthService.lastInteractiveWriteGrantAt(ownerId));
     }
 
     private boolean maySendRepost(AssistantStore.Tx tx, String materialId, ObjectNode rec, String ownerId,
@@ -5076,8 +4487,9 @@ public class AutoRepostService {
         if (automatic && rec.path("candidateWindowMs").asLong() > 0L) {
             ObjectNode material = tx.rewriteMaterial(materialId, now);
             long published = material == null ? rec.path("sourcePublishedAt").asLong() : material.path("publishedAt").asLong();
-            if (published <= 0L || published > now || now - published > rec.path("candidateWindowMs").asLong()) {
-                rec.remove(List.of("autoRetryAt", "automaticRetryRunning"));
+            ObjectNode source = tx.get("source", rec.path("authorId").asText());
+            if (source == null || published < automaticQuoteCutoff(source, ownerId)
+                    || published <= 0L || published > now || now - published > rec.path("candidateWindowMs").asLong()) {
                 tx.put("auto_repost", materialId, rec.put("status", "SKIPPED").put("reason", "原帖已超出本轮引用的时间范围"));
                 return false;
             }
@@ -5087,27 +4499,12 @@ public class AutoRepostService {
         }
         RepostCooldown pause = repostCooldown(tx, rec, ownerId, ownerUsername, materialId, exemptAuthor, now);
         if (!recentOwnerTimelineCheck(tx, ownerId, ownerUsername, now))
-            pause = new RepostCooldown("SKIPPED_COOLDOWN", now + PaidCapabilityGate.RETRY_INTERVAL_MS, "暂时无法核实发布账号的最新发帖时间，稍后重查");
+            pause = new RepostCooldown("SKIPPED_COOLDOWN", "暂时无法核实发布账号的最新发帖时间");
         long windowCheckAt = clock.millis();
         if (automatic && isInAutoRepostQuietWindow(windowCheckAt)) {
-            long end = com.xops.hub.config.XOpsProperties.nextQuietWindowEndEpochMs(windowCheckAt, AssistantRetention.ZONE, quietStartHour(), quietEndHour());
-            pause = new RepostCooldown("SKIPPED_QUIET_HOURS", end, quietWindowReason());
+            pause = new RepostCooldown("SKIPPED_QUIET_HOURS", quietWindowReason());
         }
         if (pause == null) return true;
-        if (isArchiveFallbackRepost(rec)) {
-            rec.remove(List.of("autoRetryAt", "automaticRetryRunning"));
-            tx.put("auto_repost", materialId, rec.put("status", "SKIPPED")
-                    .put("reason", "历史回溯候选未能在当前空闲窗口立即发送，不进入延迟重试队列"));
-            return false;
-        }
-        if (rec.path("automaticRetryRunning").asBoolean()) {
-            if (isAutoRepostRetryStale(tx, materialId, rec, now)) {
-                tx.put("auto_repost", materialId, cancelQueuedAutoRepost(rec, "原帖或重试等待已超过 48 小时时效窗口，已自动取消重试"));
-                return false;
-            }
-            rec.put("autoRetryAt", pause.readyAt);
-        }
-        rec.remove("automaticRetryRunning");
         tx.put("auto_repost", materialId, rec.put("status", pause.status).put("reason", pause.getMessage()));
         return false;
     }
@@ -5174,31 +4571,15 @@ public class AutoRepostService {
                     () -> oauthService.getValidWriteAccessToken(ownerId, false));
         } catch (RuntimeException ex) {
             boolean budgetBlocked = UpstreamBudgetGuard.isBudgetReached(ex);
-            long nowMs = clock.millis();
-            long retryAt = budgetBlocked ? resolveBudgetRetryAtMs(nowMs) : 0L;
-            boolean scheduleRetry = store.tx(tx -> {
+            store.tx(tx -> {
                 ObjectNode rec = tx.get("auto_repost", materialId);
-                if (rec == null || !"EVALUATING".equals(rec.path("status").asText())) return false;
-                ObjectNode next = judgment != null ? applyJudgment(rec.deepCopy(), judgment, evaluatedAt) : rec.deepCopy();
-                next.remove("automaticRetryRunning");
-                next.put("commentText", commentText);
-                if (budgetBlocked && isAutoRepostRetryStale(tx, materialId, next, nowMs)) {
-                    next.remove("autoRetryAt");
-                    tx.put("auto_repost", materialId, cancelQueuedAutoRepost(next,
-                            "历史回溯或超期候选遇到预算保护，不进入延迟重试队列"));
-                    return false;
+                if (rec != null && "EVALUATING".equals(rec.path("status").asText())) {
+                    ObjectNode next = judgment != null ? applyJudgment(rec, judgment, evaluatedAt) : rec;
+                    tx.put("auto_repost", materialId, next.put("status", budgetBlocked ? "FAILED" : "AUTH_REQUIRED")
+                            .put("commentText", commentText).put("error", safeError(ex)));
                 }
-                boolean canSchedule = budgetBlocked && retryAt != Long.MAX_VALUE;
-                if (canSchedule) next.put("autoRetryAt", retryAt).put("budgetDeferred", true);
-                else next.remove("autoRetryAt");
-                tx.put("auto_repost", materialId, next.put("status", budgetBlocked ? "FAILED" : "AUTH_REQUIRED")
-                        .put("error", safeError(ex)));
-                return canSchedule;
+                return null;
             });
-            if (scheduleRetry) {
-                scheduleBudgetRetry(materialId, ownerId, retryAt, ex);
-                reconcileAutoRepostBacklog(nowMs);
-            }
             return;
         }
 
@@ -5271,101 +4652,22 @@ public class AutoRepostService {
             if (enforceQuietWindow && isInAutoRepostQuietWindow(clock.millis())) scheduleQuietWindowEndWakeup(clock.millis());
             return;
         } catch (RuntimeException ex) {
-            if (ex instanceof XPublishException blocked && !blocked.isDeliveryUncertain()
-                    && UpstreamBudgetGuard.isBudgetReached(blocked.getCause())) {
-                long nowMs = clock.millis();
-                long retryAt = resolveBudgetRetryAtMs(nowMs);
-                boolean scheduleRetry = store.tx(tx -> {
-                    var row = tx.get("auto_repost", materialId);
-                    if (row == null || !"SENDING".equals(row.path("status").asText())) return false;
-                    row.remove("automaticRetryRunning");
-                    if (isAutoRepostRetryStale(tx, materialId, row, nowMs)) {
-                        tx.put("auto_repost", materialId, cancelQueuedAutoRepost(row,
-                                "历史回溯或超期候选遇到预算保护，不进入延迟重试队列"));
-                        return false;
-                    }
-                    boolean canSchedule = retryAt != Long.MAX_VALUE;
-                    row.put("status", "FAILED").put("error", safeError(blocked));
-                    if (canSchedule) row.put("budgetDeferred", true).put("autoRetryAt", retryAt);
-                    else row.remove("autoRetryAt");
-                    tx.put("auto_repost", materialId, row);
-                    return canSchedule;
-                });
-                if (scheduleRetry) {
-                    scheduleBudgetRetry(materialId, ownerId, retryAt, blocked);
-                    reconcileAutoRepostBacklog(nowMs);
-                }
-                return;
-            }
-            boolean retryable = markSendFailure("auto_repost", materialId, ex);
-            if (retryable && paidGate != null) {
-                boolean shouldRecordRetry = store.tx(tx -> {
-                    ObjectNode row = tx.get("auto_repost", materialId);
-                    return row != null && !"SKIPPED".equals(row.path("status").asText(""));
-                });
-                if (shouldRecordRetry) {
-                    paidGate.scheduleIdempotentRetry("auto-repost:" + materialId, "x_tweet_create",
-                            PaidCapabilityGate.PRIVILEGED_USERNAME, ownerId, safeError(ex),
-                            () -> runAutomaticRepostRetry(materialId), true, store.isOwner(ownerId));
-                    reconcileAutoRepostBacklog(clock.millis());
-                }
-            }
+            markSendFailure("auto_repost", materialId, ex);
             return;
         }
         completeAutoPublish(AutoPublishMode.REPOST, materialId, ownerId, ownerUsername, topicId, receipt, quoteTweetId, commentText);
     }
 
-    private void scheduleBudgetRetry(String materialId, String ownerId, long retryAt, RuntimeException failure) {
-        if (paidGate == null || retryAt == Long.MAX_VALUE) return;
-        String key = "auto-repost:" + materialId;
-        if (!paidGate.deferRunningRetry(key, retryAt)) {
-            paidGate.scheduleIdempotentRetry(key, "x_tweet_create", PaidCapabilityGate.PRIVILEGED_USERNAME, ownerId,
-                    safeError(failure), () -> runAutomaticRepostRetry(materialId), true, store.isOwner(ownerId));
-            paidGate.deferPendingRetry(key, retryAt);
-        }
-    }
-
-    // Only a definite rejection proves that replaying the remote operation is safe.
     private boolean markSendFailure(String table, String key, RuntimeException ex) {
         boolean rejected = ex instanceof XPublishException publish && !publish.isDeliveryUncertain();
-        markSendingRecordFailed(table, key, ex, rejected);
-        return rejected;
-    }
-
-    private void markSendingRecordFailed(String table, String key, RuntimeException ex, boolean safeToRetry) {
-        long nowMs = clock.millis();
         store.tx(tx -> {
             ObjectNode rec = tx.get(table, key);
             if (rec != null && "SENDING".equals(rec.path("status").asText())) {
-                if ("auto_repost".equals(table)) {
-                    rec.remove("autoRetryAt");
-                    if (safeToRetry && paidGate != null && isAutoRepostRetryStale(tx, key, rec, nowMs)) {
-                        tx.put(table, key, cancelQueuedAutoRepost(rec,
-                                "历史回溯或超期候选发送失败（" + safeError(ex) + "），不进入延迟重试队列"));
-                        return null;
-                    }
-                    if (safeToRetry && paidGate != null) {
-                        boolean automatic = rec.path("automaticRetryRunning").asBoolean();
-                        var existing = paidGate.getRetrySnapshot("auto-repost:" + key);
-                        if (!automatic && existing != null && existing.state() == PaidCapabilityGate.RetryState.PENDING) {
-                            rec.put("autoRetryAttempts", existing.retryCount()).put("autoRetryAt", existing.nextRetryAtEpochMs());
-                        } else {
-                            scheduleNextAttempt(rec, rec.path("autoRetryAttempts").asInt() + (automatic ? 1 : 0));
-                        }
-                    }
-                    rec.remove("automaticRetryRunning");
-                }
-                tx.put(table, key, rec.put("status", safeToRetry ? "FAILED" : "UNCERTAIN")
-                        .put("error", safeError(ex)));
+                tx.put(table, key, rec.put("status", rejected ? "FAILED" : "UNCERTAIN").put("error", safeError(ex)));
             }
             return null;
         });
-    }
-
-    private void scheduleNextAttempt(ObjectNode row, int attempts) {
-        row.put("autoRetryAttempts", attempts);
-        if (attempts < PaidCapabilityGate.MAX_IDEMPOTENT_RETRIES) row.put("autoRetryAt", clock.millis() + PaidCapabilityGate.RETRY_INTERVAL_MS);
-        else row.remove("autoRetryAt");
+        return rejected;
     }
 
     private static ObjectNode applyReceipt(ObjectNode record, PublicationReceipt receipt, String requestedQuoteId,
@@ -5509,7 +4811,7 @@ public class AutoRepostService {
                         && (tweetId.equals(projection.path("publishedTweetId").asText()) || (manual && !projection.path("manual").asBoolean())
                             || projection.path("publishedAt").asLong() > receipt.path("publishedAt").asLong())))) return pub;
             ObjectNode row = projection == null ? object() : projection;
-            row.remove(List.of("autoRetryAt", "autoRetryAttempts", "automaticRetryRunning", "quoteTweetId", "quotedTweetId"));
+            clearAutoRetryFields(row).remove(List.of("quoteTweetId", "quotedTweetId"));
             for (String field : List.of("ownerAccountId", "materialId", "topicId", "authorId", "username", "authorName", "sourceUrl",
                     "status", "publicationMode", "text", "publishedTweetId", "publishedTweetUrl", "publishedAt", "error",
                     "requestedQuoteTweetId", "quoteTweetId", "quotedTweetId")) {
@@ -5538,7 +4840,6 @@ public class AutoRepostService {
         ObjectNode pub = object().put("source", rewrite ? "AUTO_REWRITE_POST" : quoteSource("AUTO", receipt.mode()))
                 .put("ownerAccountId", ownerId).put("topicId", topicId).put("materialId", materialId).put("requestedText", requestedText);
         persistAcceptedReceipt(prefix + "-" + materialId, applyReceipt(pub, receipt, requestedQuoteId, doneMs, username));
-        if (paidGate != null) paidGate.markSucceeded(prefix + ":" + materialId);
         try {
             recordOwnerPublishAndScheduleNextSlot(ownerId, username, doneMs);
         } catch (RuntimeException schedulingFailure) {
@@ -5772,9 +5073,7 @@ public class AutoRepostService {
         if (existing == null) return true;
         if (!boundPublisherMatches(tx, existing, ownerId)) return false;
         String status = existing.path("status").asText("");
-        return "SKIPPED_COOLDOWN".equals(status) || "SKIPPED_QUIET_HOURS".equals(status)
-                || "SKIPPED_LIMIT".equals(status)
-                || ("SKIPPED".equals(status) && !previewMatchesMaterial(existing, material));
+        return "SKIPPED".equals(status) && !previewMatchesMaterial(existing, material);
     }
 
     private ObjectNode authorizedRewriteAtStage(AssistantStore.Tx tx, String materialId, String ownerId, String stage) {

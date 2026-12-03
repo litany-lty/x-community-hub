@@ -6378,7 +6378,8 @@
                         ? (isRewrite ? ` · 适格 ${rawScore}` : ` · 热度 ${rawScore}`) : "";
                     const pubUrl = item.publishedTweetUrl && typeof safeHttpUrl === "function" ? safeHttpUrl(item.publishedTweetUrl) : "";
                     const srcUrl = item.sourceUrl && typeof safeHttpUrl === "function" ? safeHttpUrl(item.sourceUrl) : "";
-                    const detailText = (st === "PUBLISHED" ? item.text : "") || item.rewrittenText || item.commentText || item.reason || item.error || item.summary || "";
+                    const failureDetail = !isRewrite && ["AUTH_REQUIRED", "FAILED", "JUDGE_FAILED"].includes(st) ? item.error : "";
+                    const detailText = failureDetail || (st === "PUBLISHED" ? item.text : "") || item.rewrittenText || item.commentText || item.reason || item.error || item.summary || "";
                     const action = retryable.get(activityKey(item));
                     const canRetry = hasRetryList ? Boolean(action) : ["AUTH_REQUIRED", "JUDGE_FAILED", "FAILED", "SKIPPED_COOLDOWN", "SKIPPED_AUTHOR_COOLDOWN", "SKIPPED_QUIET_HOURS"].includes(st);
                     const itemId = item.materialId || item.id || "";

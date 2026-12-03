@@ -233,6 +233,8 @@ class ScheduledTweetServiceTest {
         assertTrue(publishResult.writeAuthorized());
         assertTrue(publishResult.mediaWriteAuthorized());
         assertTrue(publishResult.offlineRefreshable());
+        long publishGrantAt = oauthService.lastInteractiveWriteGrantAt("1001");
+        assertTrue(publishGrantAt > 0);
 
         Path encFile = tempDir.resolve("users").resolve("by-id").resolve("1001").resolve("oauth_token_v1.enc");
         assertTrue(Files.exists(encFile), "encrypted token file should exist on disk");
@@ -251,6 +253,7 @@ class ScheduledTweetServiceTest {
         assertTrue(preservedCap.writeAuthorized());
         assertTrue(preservedCap.mediaWriteAuthorized());
         assertTrue(preservedCap.offlineRefreshable());
+        assertEquals(publishGrantAt, oauthService.lastInteractiveWriteGrantAt("1001"));
         assertEquals("rt-initial", tokenStore.load("1001").refreshToken());
 
         // 4. 二次授权跨账号校验：若回调返回不同 X ID 则拒绝保存
@@ -303,6 +306,25 @@ class ScheduledTweetServiceTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void rateLimitedScheduledTweetRequiresAnExplicitRetryAfterRecovery() {
+        seedValidWriteToken("1001", "alice");
+        long due = clock.millis() + 30_000;
+        var job = service.createScheduledTweet("1001", "alice", "待发布的推文", due, "limited", List.of());
+        clock.setMillis(due);
+        tweetResponseStatus = 429;
+        service.processDueJobsForAccount("1001");
+        assertEquals(ScheduledTweetStatus.FAILED, findJobById("1001", job.id()).status());
+        tweetResponseStatus = 201;
+        clock.setMillis(due + 600_000);
+        service.recoverAllAccountsOnStartup();
+        service.processDueJobsForAccount("1001");
+        assertEquals(1, tweetPostCalls.get());
+        var failed = findJobById("1001", job.id());
+        assertEquals(ScheduledTweetStatus.FAILED, failed.status());
+        assertNotNull(failed.confirmToken());
     }
 
     @Test

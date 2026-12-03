@@ -1769,8 +1769,6 @@ public class AssistantStore {
                 FROM heads h JOIN revisions r USING(kind,id,ver)
                 WHERE h.kind='auto_repost'
                   AND coalesce(json_extract(r.data,'$.status'),'') NOT IN ('SENDING','UNCERTAIN','EVALUATING','RETRY_QUEUED','OWNER_REVIEW_REQUIRED')
-                  AND NOT (json_extract(r.data,'$.status') IN ('FAILED','SKIPPED_QUIET_HOURS','SKIPPED_COOLDOWN','SKIPPED_AUTHOR_COOLDOWN')
-                           AND coalesce(json_extract(r.data,'$.autoRetryAt'),0)>0)
                   AND (coalesce(json_extract(r.data,'$.status'),'')<>'PUBLISHED' OR (
                       coalesce(json_extract(r.data,'$.publishedAt'),json_extract(r.data,'$.dispatchedAt'),h.changed) < ? AND EXISTS (
                       SELECT 1 FROM heads ph JOIN revisions pr ON pr.kind=ph.kind AND pr.id=ph.id AND pr.ver=ph.ver
@@ -1787,8 +1785,8 @@ public class AssistantStore {
                             AND json_extract(r.data,'$.createdAt')>0
                            THEN json_extract(r.data,'$.createdAt') END,
                       h.changed
-                  ) < ?
-                """, cutoffMillis, cutoffMillis);
+                  ) < CASE WHEN json_extract(r.data,'$.status')='PUBLISHED' THEN ? ELSE ? END
+                """, cutoffMillis, cutoffMillis, rewriteCutoffMillis);
             changes += deleteByIds("auto_repost", expiredAutoReposts);
 
             if (changes > 0) {

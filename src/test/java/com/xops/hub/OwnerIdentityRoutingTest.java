@@ -183,7 +183,7 @@ class OwnerIdentityRoutingTest {
         // The old database stored only the ID and handle. Ordinary scheduling eligibility still holds.
         owners.tx(tx -> tx.put("meta", "owner", mapper.createObjectNode().put("accountId", "202").put("username", "elidlicom")));
         var restored = new com.xops.hub.service.ScheduledTweetService(props, mapper, oauth, publish,
-                java.time.Clock.fixed(now.plusSeconds(32), java.time.ZoneOffset.UTC));
+                java.time.Clock.fixed(now.plusSeconds(30), java.time.ZoneOffset.UTC));
         restored.setAssistantStore(new AssistantStore(dir.resolve("assistant"), mapper));
         try {
             restored.processDueJobsForAccount("202");

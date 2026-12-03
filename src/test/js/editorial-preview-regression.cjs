@@ -427,6 +427,15 @@ test("verification displays the last dispatched fallback text", () => {
     assert.doesNotMatch(el.innerHTML, /planned/);
 });
 
+test("failed quote activity shows the authorization error even when its comment was ready", () => {
+    const el = {};
+    const row = { id: "123", status: "AUTH_REQUIRED", commentText: "已生成附文", reason: "内容达标", error: "需要重新授予发帖权限" };
+    const ctx = vm.createContext({ $: () => el, esc: String, escapeHtml: String, dashboard: { autoReposts: [row] } });
+    vm.runInContext(functionsBetween('const autoFeedEl = $("assistantAutoRepostFeed");', 'const capabilities = dashboard.capabilities'), ctx);
+    assert.match(el.innerHTML, /需要重新授予发帖权限/);
+    assert.doesNotMatch(el.innerHTML, /已生成附文|内容达标/);
+});
+
 test("older actionable rewrites stay accessible alongside the eight recent activities", () => {
     const recent = Array.from({ length: 8 }, (_, i) => ({ id: String(i), autoKind: "REPOST", status: "SKIPPED" }));
     const frozen = { id: "101", autoKind: "REWRITE", status: "SKIPPED_QUIET_HOURS", rewrittenText: "旧定稿" };

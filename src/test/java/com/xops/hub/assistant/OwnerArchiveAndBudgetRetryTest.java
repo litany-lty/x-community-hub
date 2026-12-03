@@ -69,7 +69,7 @@ class OwnerArchiveAndBudgetRetryTest {
     }
 
     @Test
-    void budgetBlockedTokenRefreshResumesAfterRestartWithoutReauthorization() {
+    void budgetBlockedTokenRefreshEndsTheQuoteWithoutReauthorizationOrRetry() {
         var store = new AssistantStore(dir, mapper);
         var now = new AtomicLong(Instant.parse("2026-11-28T01:00:00Z").toEpochMilli());
         var clock = mock(Clock.class);
@@ -78,7 +78,7 @@ class OwnerArchiveAndBudgetRetryTest {
         var oauth = mock(XOAuthService.class);
         var publish = mock(XPublishClient.class);
         var blocked = new XDataProviderException(429, UpstreamBudgetGuard.BUDGET_REACHED_MESSAGE);
-        when(oauth.getValidWriteAccessToken("101", false)).thenThrow(blocked, blocked).thenReturn("token");
+        when(oauth.getValidWriteAccessToken("101", false)).thenThrow(blocked).thenReturn("token");
         when(publish.createTweet("token", "已有评论", List.of(), "2001")).thenReturn("3001");
         store.tx(tx -> {
             tx.put("meta", "owner", mapper.createObjectNode().put("bindingSource", "EXPLICIT").put("accountId", "101").put("username", "author"));
@@ -88,33 +88,27 @@ class OwnerArchiveAndBudgetRetryTest {
                     .put("materialId", "2001").put("topicId", "t1").put("authorId", "102").put("username", "source"));
             return null;
         });
-        var gate = new PaidCapabilityGate(clock);
         var auto = new AutoRepostService(store, mock(SourceCollector.class), mock(PiAgentViralJudge.class), oauth, publish, clock);
-        ReflectionTestUtils.setField(auto, "paidGate", gate);
+
         try {
             ReflectionTestUtils.invokeMethod(auto, "dispatchCommentAndPublish", "2001", "101", "author",
                     "t1", "已有评论", null, 0L, true);
             var row = store.tx(tx -> tx.get("auto_repost", "2001"));
             assertThat(row.path("status").asText()).isEqualTo("FAILED");
-            assertThat(row.path("autoRetryAt").asLong()).isGreaterThan(now.get());
-            var restarted = new PaidCapabilityGate(clock);
-            ReflectionTestUtils.setField(auto, "paidGate", restarted);
+            assertThat(row.has("autoRetryAt")).isFalse();
             auto.recoverStaleRecords();
             now.addAndGet(PaidCapabilityGate.RETRY_INTERVAL_MS + 1);
-            restarted.runDueRetries();
+            auto.runOwnerIdleRepostPatrol();
+            verify(oauth).getValidWriteAccessToken("101", false);
             verifyNoInteractions(publish);
-            assertThat(restarted.getRetrySnapshot("auto-repost:2001").retryCount()).isZero();
-            now.addAndGet(PaidCapabilityGate.RETRY_INTERVAL_MS + 1);
-            restarted.runDueRetries();
-            verify(publish).createTweet("token", "已有评论", List.of(), "2001");
-            assertThat(store.tx(tx -> tx.get("auto_repost", "2001")).path("status").asText()).isEqualTo("PUBLISHED");
+            assertThat(store.tx(tx -> tx.get("auto_repost", "2001")).path("status").asText()).isEqualTo("FAILED");
         } finally {
             auto.shutdown();
         }
     }
 
     @Test
-    void monthlyBudgetExhaustionDefersAutoRepostToNextMonthWithoutTenMinuteChurn() {
+    void legacyMonthlyBudgetDeferralIsRetiredOnceAndNeverPublishes() {
         var shanghai = java.time.ZoneId.of("Asia/Shanghai");
         var now = new AtomicLong(Instant.parse("2026-11-29T01:00:00Z").toEpochMilli());
         var clock = mock(Clock.class);
@@ -140,9 +134,8 @@ class OwnerArchiveAndBudgetRetryTest {
         var collector = mock(SourceCollector.class);
         var oauth = mock(XOAuthService.class);
         when(oauth.getValidWriteAccessToken("42", false)).thenReturn("token");
-        var gate = new PaidCapabilityGate(clock);
         var auto = new AutoRepostService(store, collector, mock(PiAgentViralJudge.class), oauth, client, clock);
-        ReflectionTestUtils.setField(auto, "paidGate", gate);
+
         try {
             store.tx(tx -> {
                 tx.put("meta", "owner", mapper.createObjectNode().put("bindingSource", "EXPLICIT").put("accountId", "42").put("username", "elidlicom"));
@@ -156,13 +149,10 @@ class OwnerArchiveAndBudgetRetryTest {
             });
             auto.recoverStaleRecords();
             int versionsAfterRecover = store.tx(tx -> tx.versions("auto_repost", "2001").size());
-            assertThat(store.tx(tx -> tx.get("auto_repost", "2001")).path("autoRetryAt").asLong()).isEqualTo(expectedMonthReset);
-
-            for (int i = 0; i < 36; i++) {
-                now.addAndGet(PaidCapabilityGate.RETRY_INTERVAL_MS);
-                gate.runDueRetries();
-            }
-            verifyNoInteractions(collector);
+            assertThat(store.tx(tx -> tx.get("auto_repost", "2001")).has("autoRetryAt")).isFalse();
+            now.set(expectedMonthReset);
+            auto.recoverStaleRecords();
+            verifyNoInteractions(collector, oauth);
             assertThat(store.tx(tx -> tx.versions("auto_repost", "2001")).size()).isEqualTo(versionsAfterRecover);
         } finally {
             auto.shutdown();
@@ -171,105 +161,44 @@ class OwnerArchiveAndBudgetRetryTest {
     }
 
     @Test
-    void backlogReconcilerCapsTheQueueAndMovesLegacyMidnightRetriesToOneAm() {
-        var store = new AssistantStore(dir.resolve("backlog"), mapper);
-        var now = new AtomicLong(Instant.parse("2026-11-29T15:50:00Z").toEpochMilli()); // 23:50 CST (quiet hours)
-        var clock = mock(Clock.class);
-        when(clock.millis()).thenAnswer(call -> now.get());
-        when(clock.instant()).thenAnswer(call -> Instant.ofEpochMilli(now.get()));
-
-        var collector = mock(SourceCollector.class);
-        when(collector.fetchLatestAccountPostEpochMs("elidlicom", "42"))
-                .thenAnswer(call -> now.get() - 3L * 3600_000L);
-        var oauth = mock(XOAuthService.class);
-        when(oauth.getValidWriteAccessToken("42", false)).thenReturn("token");
-        var publish = mock(XPublishClient.class);
-        when(publish.createTweet(org.mockito.ArgumentMatchers.eq("token"), org.mockito.ArgumentMatchers.anyString(),
-                org.mockito.ArgumentMatchers.eq(List.of()), org.mockito.ArgumentMatchers.anyString()))
-                .thenReturn("99001", "99002");
-
-        long midnightRetryAt = Instant.parse("2026-11-29T16:00:05Z").toEpochMilli(); // 00:00:05 CST
-        store.tx(tx -> {
-            tx.put("meta", "owner", mapper.createObjectNode()
-                    .put("bindingSource", "EXPLICIT").put("accountId", "42").put("username", "elidlicom"));
-            tx.put("source", "7", mapper.createObjectNode()
-                    .put("authorId", "7").put("username", "source").put("status", "ACTIVE").put("autoRepostEnabled", true));
-
-            // 5 stale queued retries (3 to 26 days old)
-            for (int d = 3; d <= 7; d++) {
-                String id = "300" + d;
-                long oldPub = now.get() - d * 24L * 3600_000L;
-                tx.put("material", id, mapper.createObjectNode().put("id", id).put("authorId", "7")
-                        .put("username", "source").put("kind", "POST").put("text", "Old post " + id).put("publishedAt", oldPub));
-                tx.put("auto_repost", id, mapper.createObjectNode().put("materialId", id).put("authorId", "7")
-                        .put("username", "source").put("status", "SKIPPED_QUIET_HOURS").put("commentText", "Comment " + id)
-                        .put("sourcePublishedAt", oldPub).put("createdAt", now.get() - 3600_000L)
-                        .put("autoRetryAt", midnightRetryAt));
-            }
-
-            // 1 archive-fallback candidate queued by legacy bug
-            String archiveId = "3099";
-            long archivePub = now.get() - 10L * 24L * 3600_000L;
-            tx.put("material", archiveId, mapper.createObjectNode().put("id", archiveId).put("authorId", "7")
-                    .put("username", "source").put("kind", "POST").put("text", "Archive post").put("publishedAt", archivePub));
-            tx.put("auto_repost", archiveId, mapper.createObjectNode().put("materialId", archiveId).put("authorId", "7")
-                    .put("username", "source").put("status", "SKIPPED_QUIET_HOURS").put("commentText", "Archive comment")
-                    .put("candidateWindowMs", AutoRepostService.RECENT_REPOST_FALLBACK_MAX_AGE_MS)
-                    .put("sourcePublishedAt", archivePub).put("autoRetryAt", midnightRetryAt));
-
-            // 4 fresh queued retries (30m, 20m, 10m, 5m old -> only newest 2: 4004 & 4003 should survive)
-            long[] agesMin = {30L, 20L, 10L, 5L};
-            for (int i = 0; i < agesMin.length; i++) {
-                String id = "400" + (i + 1);
-                long freshPub = now.get() - agesMin[i] * 60_000L;
-                tx.put("material", id, mapper.createObjectNode().put("id", id).put("authorId", "7")
-                        .put("username", "source").put("kind", "POST").put("text", "Fresh post " + id).put("publishedAt", freshPub));
-                tx.put("auto_repost", id, mapper.createObjectNode().put("materialId", id).put("authorId", "7")
-                        .put("username", "source").put("status", "SKIPPED_QUIET_HOURS").put("commentText", "Fresh comment " + id)
-                        .put("sourcePublishedAt", freshPub).put("createdAt", freshPub + 1_000L)
-                        .put("autoRetryAt", midnightRetryAt));
-            }
-            return null;
-        });
-
-        var gate = new PaidCapabilityGate(clock);
-        var auto = new AutoRepostService(store, collector, mock(PiAgentViralJudge.class), oauth, publish, clock);
-        ReflectionTestUtils.setField(auto, "paidGate", gate);
+    void restartRetiresEveryLegacyRetryAndPreservesKnownAndUncertainOutcomes() {
+        var store = new AssistantStore(dir, mapper);
+        var clock = Clock.fixed(Instant.parse("2026-11-29T17:00:00Z"), ZoneOffset.UTC);
+        var publisher = mock(XPublishClient.class);
+        var auto = new AutoRepostService(store, mock(SourceCollector.class), mock(PiAgentViralJudge.class),
+                mock(XOAuthService.class), publisher, clock);
+        var statuses = List.of("RETRY_QUEUED", "FAILED", "AUTH_REQUIRED", "JUDGE_FAILED", "SKIPPED_COOLDOWN",
+                "SKIPPED_AUTHOR_COOLDOWN", "SKIPPED_QUIET_HOURS", "EVALUATING", "SENDING", "UNCERTAIN", "PUBLISHED");
         try {
-            List<String> recovered = auto.recoverStaleRecords();
-            assertThat(recovered).containsExactlyInAnyOrder("4003", "4004");
-            assertThat(auto.countPendingAutoRepostRetries()).isEqualTo(2);
-
-            for (String canceledId : List.of("3003", "3004", "3005", "3006", "3007", "3099", "4001", "4002")) {
-                var row = store.tx(tx -> tx.get("auto_repost", canceledId));
-                assertThat(row.path("status").asText()).isEqualTo("SKIPPED");
-                assertThat(row.has("autoRetryAt")).isFalse();
-                assertThat(gate.getRetrySnapshot("auto-repost:" + canceledId)).isNull();
+            store.tx(tx -> {
+                for (String status : statuses) {
+                    tx.put("auto_repost", status, mapper.createObjectNode().put("status", status)
+                            .put("autoRetryAt", clock.millis()).put("autoRetryAttempts", 1)
+                            .put("budgetDeferred", true).put("automaticRetryRunning", true)
+                            .put("deferredPendingEval", true).put("deferredUntilMs", clock.millis())
+                            .put("error", "original detail").put("commentText", "original comment"));
+                }
+                return null;
+            });
+            auto.recoverStaleRecords();
+            auto.recoverStaleRecords();
+            for (String status : statuses) {
+                var row = store.tx(tx -> tx.get("auto_repost", status));
+                String expected = switch (status) {
+                    case "EVALUATING" -> "JUDGE_FAILED";
+                    case "SENDING" -> "UNCERTAIN";
+                    case "RETRY_QUEUED" -> "FAILED";
+                    default -> status;
+                };
+                assertThat(row.path("status").asText()).isEqualTo(expected);
+                assertThat(row.path("commentText").asText()).isEqualTo("original comment");
+                for (String field : List.of("autoRetryAt", "autoRetryAttempts", "budgetDeferred", "automaticRetryRunning",
+                        "deferredPendingEval", "deferredUntilMs")) {
+                    assertThat(row.has(field)).as("%s on %s", field, status).isFalse();
+                }
+                assertThat(row.path("version").asInt()).isEqualTo(2);
             }
-
-            // Older records were scheduled at midnight. Restore both without spending a retry or sending early.
-            now.set(Instant.parse("2026-11-29T16:00:10Z").toEpochMilli());
-            gate.runDueRetries();
-            verifyNoInteractions(publish);
-            long openingRetryAt = Instant.parse("2026-11-29T17:00:05Z").toEpochMilli();
-            for (String id : List.of("4003", "4004")) {
-                var pending = gate.getRetrySnapshot("auto-repost:" + id);
-                assertThat(pending.nextRetryAtEpochMs()).isEqualTo(openingRetryAt);
-                assertThat(pending.retryCount()).isZero();
-            }
-            now.set(openingRetryAt);
-            gate.runDueRetries();
-
-            verify(publish, org.mockito.Mockito.times(1)).createTweet(
-                    org.mockito.ArgumentMatchers.eq("token"),
-                    org.mockito.ArgumentMatchers.anyString(),
-                    org.mockito.ArgumentMatchers.eq(List.of()),
-                    org.mockito.ArgumentMatchers.anyString());
-
-            String s3 = store.tx(tx -> tx.get("auto_repost", "4003")).path("status").asText();
-            String s4 = store.tx(tx -> tx.get("auto_repost", "4004")).path("status").asText();
-            assertThat(List.of(s3, s4)).contains("PUBLISHED");
-            assertThat(List.of(s3, s4)).anyMatch(st -> st.startsWith("SKIPPED_"));
+            verifyNoInteractions(publisher);
         } finally {
             auto.shutdown();
         }
@@ -317,9 +246,8 @@ class OwnerArchiveAndBudgetRetryTest {
             return null;
         });
 
-        var gate = new PaidCapabilityGate(clock);
         var auto = new AutoRepostService(store, collector, judge, oauth, client, clock);
-        ReflectionTestUtils.setField(auto, "paidGate", gate);
+
         try {
             // 1) Exhaust hourly tweet budget -> patrol short-circuits immediately with 0 LLM calls
             PaidCapabilityGate.runWithCaller("elidlicom", "42", true, () ->
@@ -328,8 +256,25 @@ class OwnerArchiveAndBudgetRetryTest {
             assertThat(budgetRes.path("status").asText()).isEqualTo("BUDGET_DEFERRED");
             verifyNoInteractions(judge);
 
-            // 2) Advance to next hour so budget resets; make OAuth fail with AUTH_REQUIRED -> patrol stops after 1st source!
+            // The next patrol after a budget reset ignores the old source posts.
             now.addAndGet(3600_000L);
+            when(judge.evaluate(org.mockito.ArgumentMatchers.any())).thenReturn(
+                    new PiAgentViralJudge.ViralJudgment(false, 5, false, 5, 5, 5, 5,
+                            "ROUTINE", "", "Old post", ""));
+            auto.runOwnerIdleRepostPatrol();
+            verifyNoInteractions(judge);
+            now.addAndGet(60_000L);
+            store.tx(tx -> {
+                for (int i = 1; i <= 2; i++) {
+                    String mid = "600" + i;
+                    tx.put("material", mid, mapper.createObjectNode().put("id", mid).put("authorId", "10" + i)
+                            .put("username", "src" + i).put("kind", "POST")
+                            .put("text", "A fresh update from source " + i + " after the budget recovered.")
+                            .put("publishedAt", now.get() - 1_000L));
+                }
+                return null;
+            });
+            // A new authorization failure stops the current patrol after its first new candidate.
             when(judge.evaluate(org.mockito.ArgumentMatchers.any())).thenReturn(
                     new PiAgentViralJudge.ViralJudgment(true, 92, true, 90, 90, 90, 90,
                             "MODEL_RELEASE", "Release", "High signal", "Great release!"));
@@ -367,7 +312,6 @@ class OwnerArchiveAndBudgetRetryTest {
             var archRow = store.tx(tx -> tx.get("auto_repost", "6099"));
             assertThat(archRow.path("status").asText()).isEqualTo("SKIPPED");
             assertThat(archRow.has("autoRetryAt")).isFalse();
-            assertThat(auto.countPendingAutoRepostRetries()).isZero();
         } finally {
             auto.shutdown();
             pool.shutdown();
@@ -538,11 +482,6 @@ class OwnerArchiveAndBudgetRetryTest {
         when(collector.fetchLatestAccountPostEpochMs("elidlicom", "42"))
                 .thenAnswer(call -> now.get() - 3L * 3600_000L);
         var judge = mock(PiAgentViralJudge.class);
-        when(judge.evaluate(org.mockito.ArgumentMatchers.argThat(in -> in != null && in.postText().contains("M-9101"))))
-                .thenThrow(new RuntimeException("judge temporary failure"));
-        when(judge.evaluate(org.mockito.ArgumentMatchers.argThat(in -> in != null && in.postText().contains("M-9102"))))
-                .thenReturn(new PiAgentViralJudge.ViralJudgment(false, 40, false, 40, 40, 40, 40,
-                        "LOW_SIGNAL", "Low", "Not worth reposting", ""));
         when(judge.evaluate(org.mockito.ArgumentMatchers.argThat(in -> in != null && in.postText().contains("M-9103"))))
                 .thenReturn(new PiAgentViralJudge.ViralJudgment(true, 92, true, 90, 90, 90, 90,
                         "FEATURE_UPDATE", "Update", "High signal", "Clean fresh quote for 9103!"));
@@ -574,7 +513,7 @@ class OwnerArchiveAndBudgetRetryTest {
             for (String id : List.of("9101", "9102")) {
                 tx.put("auto_repost", id, mapper.createObjectNode()
                         .put("materialId", id).put("authorId", "7").put("username", "sourceA")
-                        .put("status", "FAILED").put("budgetDeferred", true)
+                        .put("status", id.equals("9101") ? "AUTH_REQUIRED" : "FAILED").put("budgetDeferred", true)
                         .put("autoRetryAt", now.get() - 1_000L)
                         .put("createdAt", now.get() - 10 * 60_000L));
             }
@@ -583,18 +522,12 @@ class OwnerArchiveAndBudgetRetryTest {
 
         var auto = new AutoRepostService(store, collector, judge, oauth, publish, clock);
         try {
-            assertThat(auto.countPendingAutoRepostRetries()).isEqualTo(2);
-            ReflectionTestUtils.invokeMethod(auto, "runAutomaticRepostRetry", "9101");
-            ReflectionTestUtils.invokeMethod(auto, "runAutomaticRepostRetry", "9102");
-
-            var rec1 = store.tx(tx -> tx.get("auto_repost", "9101"));
-            var rec2 = store.tx(tx -> tx.get("auto_repost", "9102"));
-            assertThat(rec1.path("status").asText()).isEqualTo("JUDGE_FAILED");
-            assertThat(rec1.path("autoRetryAt").asLong(0L)).isZero();
-            assertThat(rec2.path("status").asText()).isEqualTo("SKIPPED");
-            assertThat(rec2.path("autoRetryAt").asLong(0L)).isZero();
-            assertThat(auto.countPendingAutoRepostRetries()).isZero();
-
+            auto.recoverStaleRecords();
+            for (String id : List.of("9101", "9102")) {
+                var row = store.tx(tx -> tx.get("auto_repost", id));
+                assertThat(row.path("status").asText()).isEqualTo(id.equals("9101") ? "AUTH_REQUIRED" : "FAILED");
+                assertThat(row.has("autoRetryAt")).isFalse();
+            }
             var patrol = auto.runOwnerIdleRepostPatrol();
             assertThat(patrol.path("status").asText()).isEqualTo("PUBLISHED");
             assertThat(patrol.path("materialId").asText()).isEqualTo("9103");
@@ -645,9 +578,7 @@ class OwnerArchiveAndBudgetRetryTest {
 
         var auto = new AutoRepostService(store, collector, judge, oauth, publish, clock);
         try {
-            assertThat(auto.countPendingAutoRepostRetries()).isZero();
-            int cleaned = auto.reconcileAutoRepostBacklog(now.get());
-            assertThat(cleaned).isEqualTo(2);
+            auto.recoverStaleRecords();
             assertThat(store.tx(tx -> tx.get("auto_repost", "9201")).path("autoRetryAt").asLong(0L)).isZero();
             assertThat(store.tx(tx -> tx.get("auto_repost", "9202")).path("autoRetryAt").asLong(0L)).isZero();
 

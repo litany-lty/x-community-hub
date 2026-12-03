@@ -288,16 +288,6 @@ public final class ScheduledTweetModels {
             );
         }
 
-        public ScheduledTweetJob scheduleIdempotentRetry(long nextScheduledAtEpochMs, String errorMessage, long nowMs) {
-            return new ScheduledTweetJob(
-                    id, accountId, username, text, media, nextScheduledAtEpochMs,
-                    ScheduledTweetStatus.SCHEDULED, OverdueReason.NONE, false, false,
-                    null, clientRequestId, contentFingerprint, attemptCount,
-                    createdAtEpochMs, nowMs, 0L, 0L,
-                    publishedAtEpochMs, publishedTweetId, publishedTweetUrl, errorMessage, assistantSource,
-                    quoteTweetId, quoteTweetUrl, null, 0L, null
-            );
-        }
     }
 
     public record ScheduledTweetListResponse(

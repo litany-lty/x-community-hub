@@ -155,7 +155,7 @@ class PaidCapabilityExclusivityAndRetryTest {
     }
 
     @Test
-    void idempotentTenMinuteRetryExecutesAtMostThreeTimesAndScheduledTweetsRetryIdempotently(@TempDir Path dir) throws Exception {
+    void paidReadsRetryAtMostThreeTimesAndFailedScheduledWritesNeverRetryAutomatically(@TempDir Path dir) throws Exception {
         MutableClock clock = new MutableClock(Instant.parse("2026-11-24T05:00:00Z").toEpochMilli(), ZoneId.of("Asia/Shanghai"));
         PaidCapabilityGate gate = new PaidCapabilityGate(clock);
 
@@ -207,7 +207,7 @@ class PaidCapabilityExclusivityAndRetryTest {
         gate.runDueRetries();
         assertThat(attempts.get()).isEqualTo(3);
 
-        // 2. ScheduledTweetService: @elidlicom bypasses daily cap and retries transient 429/503 up to 3 times at 10m intervals
+        // Owner scheduling remains available, but a rejected write must not join the paid-read retry cycle.
         XOpsProperties props = new XOpsProperties();
         props.setDiskCacheDir(dir.toString());
         props.setSchedulerEnabled(false);
@@ -221,7 +221,7 @@ class PaidCapabilityExclusivityAndRetryTest {
         XPublishClient publishClient = mock(XPublishClient.class);
         when(publishClient.createTweet(anyString(), anyString(), anyList())).thenAnswer(inv -> {
             int n = publishCalls.incrementAndGet();
-            if (n <= 2) {
+            if (n == 1) {
                 throw new XPublishException(429, "X API upstream rate limit 429", false);
             }
             return "tw-published-ok";
@@ -243,31 +243,24 @@ class PaidCapabilityExclusivityAndRetryTest {
                     .isInstanceOf(XDataProviderException.class)
                     .satisfies(ex -> assertThat(((XDataProviderException) ex).getStatusCode()).isEqualTo(403));
 
-            // Initial dispatch at firstAt -> fails with 429 -> scheduled for +10m retry #1
             clock.advanceMillis(35_000L);
             tweetService.processDueJobsForAccount(AuthorIdentity.ARCHIVE_ACCOUNT_ID);
             ScheduledTweetJob afterInitialFail = tweetService.listJobs(AuthorIdentity.ARCHIVE_ACCOUNT_ID, "elidlicom").items().stream()
                     .filter(j -> j.id().equals(job1.id())).findFirst().orElseThrow();
-            assertThat(afterInitialFail.status()).isEqualTo(ScheduledTweetStatus.SCHEDULED);
+            assertThat(afterInitialFail.status()).isEqualTo(ScheduledTweetStatus.FAILED);
             assertThat(afterInitialFail.attemptCount()).isEqualTo(1);
-            assertThat(afterInitialFail.lastError()).contains("10 分钟后幂等重试");
-
-            // Before +10m -> still waiting
-            clock.advanceMillis(5 * 60_000L);
-            tweetService.processDueJobsForAccount(AuthorIdentity.ARCHIVE_ACCOUNT_ID);
-            assertThat(publishCalls.get()).isEqualTo(1);
-
-            // At +10m -> retry #1 fires -> fails with 429 -> scheduled for +20m retry #2
-            clock.advanceMillis(5 * 60_000L + 1_000L);
+            assertThat(afterInitialFail.lastError()).contains("429");
+            for (int i = 0; i < 3; i++) {
+                clock.advanceMillis(PaidCapabilityGate.RETRY_INTERVAL_MS);
+                gate.runDueRetries();
+                tweetService.processDueJobsForAccount(AuthorIdentity.ARCHIVE_ACCOUNT_ID);
+                assertThat(publishCalls.get()).isEqualTo(1);
+            }
+            clock.advanceMillis(secondAt - clock.millis());
             tweetService.processDueJobsForAccount(AuthorIdentity.ARCHIVE_ACCOUNT_ID);
             assertThat(publishCalls.get()).isEqualTo(2);
-
-            // At +20m -> retry #2 fires -> succeeds -> PUBLISHED
-            clock.advanceMillis(PaidCapabilityGate.RETRY_INTERVAL_MS);
-            tweetService.processDueJobsForAccount(AuthorIdentity.ARCHIVE_ACCOUNT_ID);
-            assertThat(publishCalls.get()).isEqualTo(3);
             ScheduledTweetJob published = tweetService.listJobs(AuthorIdentity.ARCHIVE_ACCOUNT_ID, "elidlicom").items().stream()
-                    .filter(j -> j.id().equals(job1.id())).findFirst().orElseThrow();
+                    .filter(j -> j.id().equals(job2.id())).findFirst().orElseThrow();
             assertThat(published.status()).isEqualTo(ScheduledTweetStatus.PUBLISHED);
             assertThat(published.publishedTweetId()).isEqualTo("tw-published-ok");
         } finally {

@@ -785,8 +785,8 @@ class AutoRepostAndTierTest {
             assertThat(codexCmds).hasSize(cmdsBeforeBlocked);
             ObjectNode skippedByOwnerGap = gapStore.tx(tx -> tx.get("auto_repost", "2990101"));
             assertThat(skippedByOwnerGap.path("status").asText()).isEqualTo("SKIPPED_COOLDOWN");
-            assertThat(skippedByOwnerGap.path("deferredPendingEval").asBoolean()).isTrue();
-            assertThat(skippedByOwnerGap.path("reason").asText()).contains("1小时+" + expectedJitter + "分钟").contains("待 CD 解除后再做判断");
+            assertThat(skippedByOwnerGap.has("deferredPendingEval")).isFalse();
+            assertThat(skippedByOwnerGap.path("reason").asText()).contains("1小时+" + expectedJitter + "分钟");
 
             // /evaluate-once also short-circuits with 0 LLM calls while Global CD is active
             ObjectNode evalOnceBlocked = gapServiceWithinWindow.evaluateAuthorOnce("karpathy", mapper.createObjectNode());
@@ -818,9 +818,7 @@ class AutoRepostAndTierTest {
             gapServiceWithinWindow.shutdown();
         }
 
-        // Advance clock past Global CD [1h + N(1..10m)] (+71m):
-        // Add a 2nd tweet for @karpathy, then trigger recheckDeferredCooldownCandidates() ->
-        // BOTH deferred 2990101 and new 2990102 are evaluated in ONE single batch gate call for @karpathy, picking ONLY 2990102!
+        // A new post can publish after cooldown. The previously skipped post stays skipped.
         AtomicInteger batchGateCalls = new AtomicInteger();
         PiAgentViralJudge batchCodexJudge = new PiAgentViralJudge(mapper, codexEnv, (cmd, stdin, timeout) -> {
             if (cmd.contains("login") && cmd.contains("status")) {
@@ -830,15 +828,21 @@ class AutoRepostAndTierTest {
             String body;
             if (cmd.contains("--output-schema")) {
                 batchGateCalls.incrementAndGet();
-                body = """
-                        {
-                          "selectedMaterialId": "2990102",
-                          "items": [
-                            {"materialId":"2990102","verdict":"VIRAL_REPOST","viralScore":89,"factScore":90,"trendScore":88,"attentionScore":88,"accountFit":true,"fitScore":93,"eventMagnitude":88,"publicResonance":86,"credibility":92,"category":"MAJOR_LAUNCH","summary":"4-bit融合注意力省显存58%","reason":"一手量化基准极扎实且最契合工程受众"},
-                            {"materialId":"2990101","verdict":"SKIP","viralScore":78,"factScore":82,"trendScore":76,"attentionScore":75,"accountFit":true,"fitScore":86,"eventMagnitude":76,"publicResonance":74,"credibility":88,"category":"MAJOR_LAUNCH","summary":"开源训练内核进展","reason":"同账号本轮已有更优重磅推文"}
-                          ]
-                        }
-                        """;
+                if (!stdin.contains("candidates")) {
+                    body = """
+                            {"verdict":"VIRAL_REPOST","viralScore":89,"factScore":90,"trendScore":88,"attentionScore":88,"accountFit":true,"fitScore":93,"eventMagnitude":88,"publicResonance":86,"credibility":92,"category":"MAJOR_LAUNCH","summary":"4-bit融合注意力省显存58%","reason":"一手量化基准"}
+                            """;
+                } else {
+                    body = """
+                            {
+                              "selectedMaterialId": "2990102",
+                              "items": [
+                                {"materialId":"2990102","verdict":"VIRAL_REPOST","viralScore":89,"factScore":90,"trendScore":88,"attentionScore":88,"accountFit":true,"fitScore":93,"eventMagnitude":88,"publicResonance":86,"credibility":92,"category":"MAJOR_LAUNCH","summary":"4-bit融合注意力省显存58%","reason":"一手量化基准极扎实且最契合工程受众"},
+                                {"materialId":"2990101","verdict":"SKIP","viralScore":78,"factScore":82,"trendScore":76,"attentionScore":75,"accountFit":true,"fitScore":86,"eventMagnitude":76,"publicResonance":74,"credibility":88,"category":"MAJOR_LAUNCH","summary":"开源训练内核进展","reason":"同账号本轮已有更优重磅推文"}
+                              ]
+                            }
+                            """;
+                }
             } else {
                 body = "显存直接砍半还多，128k 长上下文这下终于不用省着塞啦😽";
             }
@@ -861,13 +865,14 @@ class AutoRepostAndTierTest {
                 AssistantWorkflow.ingest(tx, m);
                 return null;
             });
-            gapServiceAfterWindow.recheckDeferredCooldownCandidates();
+            gapServiceAfterWindow.processAuthorBatch(secondAuthorSource, gapStore.tx(tx -> List.of(
+                    tx.get("material", "2990101"), tx.get("material", "2990102"))));
             assertThat(batchGateCalls.get()).isEqualTo(1);
             ObjectNode publishedAfterGap = gapStore.tx(tx -> tx.get("auto_repost", "2990102"));
             assertThat(publishedAfterGap.path("status").asText()).isEqualTo("PUBLISHED");
             assertThat(publishedAfterGap.path("publishedTweetId").asText()).isEqualTo("2990999");
             ObjectNode siblingSkipped = gapStore.tx(tx -> tx.get("auto_repost", "2990101"));
-            assertThat(siblingSkipped.path("status").asText()).isEqualTo("SKIPPED");
+            assertThat(siblingSkipped.path("status").asText()).isEqualTo("SKIPPED_COOLDOWN");
             assertThat(siblingSkipped.path("deferredPendingEval").asBoolean()).isFalse();
 
             // Immediately after 2990102 published, BOTH Global CD and @karpathy's 16h Author CD are now active -> 0 LLM calls!
@@ -1025,7 +1030,7 @@ class AutoRepostAndTierTest {
                 assertThat(quotaPublished.path("category").asText()).isEqualTo("QUOTA_RESET");
                 assertThat(quotaPublished.path("publishedTweetId").asText()).isEqualTo("2991004");
 
-                // 2 minutes later: Global 1h+N min CD is active again -> even FEATURE_UPDATE is deferred with 0 LLM calls!
+                // 2 minutes later: Global 1h+N min CD is active again -> even FEATURE_UPDATE is skipped without querying the judge.
                 int gatesAfterQuota = directGateCalls.get();
                 ObjectNode consecutiveFeatureMat = gapStore.tx(tx -> {
                     ObjectNode m = mapper.createObjectNode().put("id", "2990105").put("authorId", "u-second")
@@ -1038,9 +1043,9 @@ class AutoRepostAndTierTest {
                 });
                 authorCdOnlySvc.processCandidate(secondAuthorSource, consecutiveFeatureMat);
                 assertThat(directGateCalls.get()).isEqualTo(gatesAfterQuota);
-                ObjectNode deferredFeature = gapStore.tx(tx -> tx.get("auto_repost", "2990105"));
-                assertThat(deferredFeature.path("status").asText()).isEqualTo("SKIPPED_COOLDOWN");
-                assertThat(deferredFeature.path("deferredPendingEval").asBoolean()).isTrue();
+                ObjectNode skippedFeature = gapStore.tx(tx -> tx.get("auto_repost", "2990105"));
+                assertThat(skippedFeature.path("status").asText()).isEqualTo("SKIPPED_COOLDOWN");
+                assertThat(skippedFeature.has("deferredPendingEval")).isFalse();
 
                 // Verify manual quote publish endpoint natively attaches quote_tweet_id
                 when(gapCollector.fetchTweetMaterialById("3110001")).thenReturn(mapper.createObjectNode()
@@ -1637,14 +1642,14 @@ class AutoRepostAndTierTest {
                 quietSvc.processCandidate(source, mat);
                 assertThat(quietSvc.processAuthorRewriteOnce(source, "owner-q", "elidlicom")).isEmpty();
                 quietSvc.enqueueAuthorBatch(source, List.of(mat));
-                quietSvc.recheckDeferredCooldownCandidates();
+                quietSvc.recoverStaleRecords();
                 quietSvc.scheduledOwnerIdleRepostCheck();
 
                 ObjectNode patrolResult = quietSvc.runOwnerIdleRepostPatrol();
                 assertThat(patrolResult.path("status").asText()).isEqualTo("QUIET_HOURS");
                 assertThat(patrolResult.path("quietStartHour").asInt()).isEqualTo(11);
                 assertThat(patrolResult.path("quietEndHour").asInt()).isEqualTo(1);
-                assertThat(quietStore.<ObjectNode>tx(tx -> tx.get("auto_repost", "5100001"))).isNull();
+                assertThat(quietStore.tx(tx -> tx.get("auto_repost", "5100001")).path("status").asText()).isEqualTo("SKIPPED_QUIET_HOURS");
             } finally {
                 quietSvc.shutdown();
             }
@@ -1709,7 +1714,7 @@ class AutoRepostAndTierTest {
     }
 
     @Test
-    void multiSlotIntervalEvaluatesFreshPinnedPostsAndDefersRunnerUpForSubsequentSlot() throws Exception {
+    void multiSlotIntervalEvaluatesFreshPinnedPostsAndNeverReplaysTheRunnerUp() throws Exception {
         ZoneId shanghai = ZoneId.of("Asia/Shanghai");
         Instant slot1Time = ZonedDateTime.of(2026, 11, 27, 1, 35, 0, 0, shanghai).toInstant();
         ObjectMapper mapper = new ObjectMapper();
@@ -1806,9 +1811,9 @@ class AutoRepostAndTierTest {
                     List.of((ObjectNode) srcAndMats.get("m1"), (ObjectNode) srcAndMats.get("m2")));
             assertThat(store.<ObjectNode>tx(tx -> tx.get("auto_repost", "6100001")).path("status").asText())
                     .isEqualTo("PUBLISHED");
-            ObjectNode deferredRunnerUp = store.tx(tx -> tx.get("auto_repost", "6100002"));
-            assertThat(deferredRunnerUp.path("status").asText()).isEqualTo("SKIPPED_COOLDOWN");
-            assertThat(deferredRunnerUp.path("deferredPendingEval").asBoolean()).isTrue();
+            ObjectNode skippedRunnerUp = store.tx(tx -> tx.get("auto_repost", "6100002"));
+            assertThat(skippedRunnerUp.path("status").asText()).isEqualTo("SKIPPED_COOLDOWN");
+            assertThat(skippedRunnerUp.has("deferredPendingEval")).isFalse();
         } finally {
             slot1Svc.shutdown();
         }
@@ -1827,16 +1832,15 @@ class AutoRepostAndTierTest {
             lockedSvc.shutdown();
         }
 
-        // Next active window (+24h > 16h same-author lock): @antigravity unlocks and publishes deferred 6100002!
+        // The next open window cannot replay the previous batch runner-up.
         Instant slot2Time = slot1Time.plusSeconds(24L * 3600L);
         AutoRepostService slot2Svc = new AutoRepostService(
                 store, mockSources, judge, mockOauth, mockPublish, Clock.fixed(slot2Time, shanghai));
         try {
             ObjectNode patrol2 = slot2Svc.runOwnerIdleRepostPatrol();
-            assertThat(patrol2.path("status").asText()).isEqualTo("PUBLISHED");
-            assertThat(patrol2.path("materialId").asText()).isEqualTo("6100002");
+            assertThat(patrol2.path("status").asText()).isEqualTo("NO_ELIGIBLE_CANDIDATE");
             verify(mockPublish, times(1)).createTweet(eq("ms-write-token"), anyString(), eq(List.of()), eq("6100001"));
-            verify(mockPublish, times(1)).createTweet(eq("ms-write-token"), anyString(), eq(List.of()), eq("6100002"));
+            verify(mockPublish, never()).createTweet(eq("ms-write-token"), anyString(), eq(List.of()), eq("6100002"));
         } finally {
             slot2Svc.shutdown();
         }
@@ -2138,14 +2142,13 @@ class AutoRepostAndTierTest {
             s3.shutdown();
         }
 
-        // 4) Next night (24h later > 16h lock): @deepseek_ai unlocks and quotes 8100002!
+        // 4) The next night the author is unlocked, but the runner-up from the previous batch stays skipped.
         Instant night2Slot1 = night1Slot1.plusSeconds(24L * 3600L);
         AutoRepostService s4 = new AutoRepostService(store, collector, judge, mockOauth, mockPublish, Clock.fixed(night2Slot1, shanghai));
         try {
             ObjectNode r4 = s4.runOwnerIdleRepostPatrol();
-            assertThat(r4.path("status").asText()).isEqualTo("PUBLISHED");
-            assertThat(r4.path("materialId").asText()).isEqualTo("8100002");
-            assertThat(quotedTweetIds).containsExactly("8100001", "8200001", "8100002");
+            assertThat(r4.path("status").asText()).isEqualTo("NO_ELIGIBLE_CANDIDATE");
+            assertThat(quotedTweetIds).containsExactly("8100001", "8200001");
         } finally {
             s4.shutdown();
             collector.stop();

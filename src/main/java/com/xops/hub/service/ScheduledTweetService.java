@@ -57,6 +57,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -162,6 +163,8 @@ public class ScheduledTweetService {
     private final CommunityHubService communityHubService;
     private static final int LOCK_STRIPES = 64;
     private final Clock clock;
+    // A wall-clock correction must not make a job created by this scheduler look overdue at startup.
+    private final AtomicLong schedulerStartedAt = new AtomicLong(Long.MAX_VALUE);
     private final Object[] accountLocks;
     private final Set<String> dispatchingAccounts = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, AcceptedDelivery> pendingAcceptedDeliveries = new ConcurrentHashMap<>();
@@ -276,6 +279,7 @@ public class ScheduledTweetService {
     public synchronized void recoverAllAccountsOnStartup() {
         if (bootRecovered.get()) return;
         long nowMs = clock.millis();
+        schedulerStartedAt.accumulateAndGet(nowMs, Math::min);
         for (String accountId : discoverScheduledAccountIds()) {
             try {
                 synchronized (accountLock(accountId)) {
@@ -1401,12 +1405,6 @@ public class ScheduledTweetService {
                             msg,
                             failMs
                     ));
-                } else if (isTransientRetryablePublishError(ex, msg)
-                        && latest.attemptCount() <= com.xops.hub.provider.PaidCapabilityGate.MAX_IDEMPOTENT_RETRIES) {
-                    long retryAt = failMs + com.xops.hub.provider.PaidCapabilityGate.RETRY_INTERVAL_MS;
-                    String retryNote = String.format("发送暂未成功（%s），已排入 10 分钟后幂等重试（第 %d/%d 次）",
-                            msg, latest.attemptCount(), com.xops.hub.provider.PaidCapabilityGate.MAX_IDEMPOTENT_RETRIES);
-                    queue.jobs().set(idx, latest.scheduleIdempotentRetry(retryAt, retryNote, failMs));
                 } else {
                     queue.jobs().set(idx, latest.markFailed(newToken, msg, failMs));
                 }
@@ -1490,21 +1488,6 @@ public class ScheduledTweetService {
             saveQueueLocked(queue);
             dispatched.set(true);
         }
-    }
-
-    private static boolean isTransientRetryablePublishError(Exception ex, String message) {
-        if (isPublishAuthExpiredMessage(message)) {
-            return false;
-        }
-        if (ex instanceof XPublishException pex) {
-            int code = pex.getStatusCode();
-            return code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
-        }
-        if (ex instanceof XDataProviderException xde) {
-            int code = xde.getStatusCode();
-            return code == 429 || code == 502 || code == 503 || code == 504;
-        }
-        return false;
     }
 
     private static boolean isPublishAuthExpiredMessage(String message) {
@@ -1613,7 +1596,8 @@ public class ScheduledTweetService {
         boolean changed = false;
         for (int i = 0; i < queue.jobs().size(); i++) {
             ScheduledTweetJob job = queue.jobs().get(i);
-            if (job.status() == ScheduledTweetStatus.SCHEDULED && nowMs - job.scheduledAtEpochMs() > graceMs) {
+            if (job.status() == ScheduledTweetStatus.SCHEDULED
+                    && missedScheduleWindow(job.scheduledAtEpochMs(), nowMs, graceMs)) {
                 queue.jobs().set(i, job.markOverdueConfirmRequired(
                         OverdueReason.MISSED_WINDOW,
                         false,
@@ -1624,7 +1608,7 @@ public class ScheduledTweetService {
                 changed = true;
             } else if (job.status() == ScheduledTweetStatus.RESEND_QUEUED
                     && job.confirmedAtEpochMs() > 0
-                    && nowMs - job.confirmedAtEpochMs() > graceMs) {
+                    && missedScheduleWindow(job.confirmedAtEpochMs(), nowMs, graceMs)) {
                 queue.jobs().set(i, job.markOverdueConfirmRequired(
                         OverdueReason.MISSED_WINDOW,
                         job.uncertainDelivery(),
@@ -1636,6 +1620,10 @@ public class ScheduledTweetService {
             }
         }
         return changed;
+    }
+
+    private boolean missedScheduleWindow(long dueAt, long now, long graceMs) {
+        return dueAt < schedulerStartedAt.get() || now - dueAt > graceMs;
     }
 
     private List<DetectedImageFormat> validateMediaUploads(List<MediaUploadInput> uploads) {
@@ -1700,6 +1688,7 @@ public class ScheduledTweetService {
     }
 
     private QueueStorage loadQueueLocked(String accountId, String fallbackUsername) {
+        schedulerStartedAt.accumulateAndGet(clock.millis(), Math::min);
         Path file = resolveQueueFile(accountId);
         if (file == null) return QueueStorage.empty(accountId, fallbackUsername);
         try {
@@ -1718,7 +1707,6 @@ public class ScheduledTweetService {
             QueueStorage queue = raw.mutableCopy(fallbackUsername);
             if (raw.version() == 1) {
                 // v1 cancellation and manual rescheduling erased the outcome of earlier attempts.
-                // An automatic retry retains its failure message and can still proceed normally.
                 for (int i = 0; i < queue.jobs().size(); i++) {
                     ScheduledTweetJob job = queue.jobs().get(i);
                     boolean cancelled = job.status() == ScheduledTweetStatus.CANCELLED;
@@ -1743,8 +1731,23 @@ public class ScheduledTweetService {
                     String fingerprint = computeContentFingerprint(old.text().trim(), hashes, send.quoteTweetId());
                     queue.jobs().set(i, old.withPublicationSource(null, send.quoteTweetId(), url, fingerprint));
                 }
-                saveQueueLocked(queue);
             }
+            boolean migrated = raw.version() < 3;
+            for (int i = 0; i < queue.jobs().size(); i++) {
+                ScheduledTweetJob job = queue.jobs().get(i);
+                // Legacy automatic retries kept the last error. Explicit reschedules clear it.
+                if (job.status() == ScheduledTweetStatus.SCHEDULED && job.attemptCount() > 0
+                        && job.lastError() != null && !job.lastError().isBlank() && job.publishedTweetId() == null) {
+                    String confirm = UUID.randomUUID().toString();
+                    String reason = "自动补发已取消。上次记录为「" + job.lastError() + "」";
+                    ScheduledTweetJob stopped = job.uncertainDelivery() || job.postRequestDispatched()
+                            ? job.markOverdueConfirmRequired(OverdueReason.UNCERTAIN_DELIVERY, true, confirm, reason, job.updatedAtEpochMs())
+                            : job.markFailed(confirm, reason, job.updatedAtEpochMs());
+                    queue.jobs().set(i, stopped);
+                    migrated = true;
+                }
+            }
+            if (migrated) saveQueueLocked(queue);
             restoreAcceptedDeliveries(queue);
             return queue;
         } catch (IOException ex) {

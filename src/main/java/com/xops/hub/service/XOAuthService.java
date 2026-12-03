@@ -89,6 +89,8 @@ public class XOAuthService {
     private final XOAuthTokenStore tokenStore;
     private final HttpClient httpClient;
     private final SecureRandom secureRandom = new SecureRandom();
+    // Startup already excludes older automatic quotes. Only interactive grants during this process matter.
+    private final Map<String, Long> writeGrantsSinceStartup = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, PkceChallengeState> pendingStates = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, PendingAuthMeta> pendingAuthMeta = new ConcurrentHashMap<>();
 
@@ -263,6 +265,10 @@ public class XOAuthService {
         }
     }
 
+    public long lastInteractiveWriteGrantAt(String accountId) {
+        return writeGrantsSinceStartup.getOrDefault(accountId, 0L);
+    }
+
     public String getValidWriteAccessToken(String accountId, boolean requireMediaWrite) {
         if (accountId == null || accountId.isBlank()) {
             throw new XDataProviderException(401, "缺少账号 ID，请重新使用 X 授权登录");
@@ -405,6 +411,9 @@ public class XOAuthService {
                         effectiveScope,
                         nowSec
                 ));
+                if (purpose == AuthPurpose.PUBLISH) {
+                    writeGrantsSinceStartup.put(user.id(), System.currentTimeMillis());
+                }
                 return;
             }
             // 默认只读登录不得覆盖或降级已有的写权限与离线刷新令牌
