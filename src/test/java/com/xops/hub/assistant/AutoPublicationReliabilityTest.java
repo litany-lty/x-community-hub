@@ -659,6 +659,7 @@ class AutoPublicationReliabilityTest {
     }
 
     @Test void patrolRetryRetainsItsSixteenHourSourceLockEvenForARelease() {
+        clock.now = Instant.parse("2026-11-26T22:00:00Z");
         String id = "9811";
         put("source", "7", get("source", "7").put("autoRepostMaxAgeHours", 48));
         put("material", id, sourcePost(id, "7", "source", clock.millis() - 60_000L));
@@ -670,7 +671,7 @@ class AutoPublicationReliabilityTest {
         put("material", "202", sourcePost("202", "7", "source", clock.millis() - 1000));
         when(publisher.createTweet("local-token", "Other comment", List.of(), "202")).thenReturn("90202");
         service.publishManualQuote("42", "elidlicom", "7", object().put("clientRequestId", "another").put("materialId", "202").put("commentText", "Other comment"));
-        clock.advanceMinutes(90);
+        clock.advanceMinutes(150);
         assertEquals("NO_ELIGIBLE_CANDIDATE", service.runOwnerIdleRepostPatrol().path("status").asText());
         service.runOwnerIdleRepostPatrol();
         assertEquals("FAILED", get("auto_repost", id).path("status").asText());
@@ -1684,7 +1685,7 @@ class AutoPublicationReliabilityTest {
         var manual = object().put("clientRequestId", "manual-only").put("materialId", "202").put("commentText", "Manual");
         service.publishManualQuote("42", "elidlicom", "other-source", manual);
         assertEquals(0, (int) store.tx(tx -> AutoRepostService.autoPublicationsToday(tx, clock.millis())));
-        clock.advanceMinutes(125);
+        clock.advanceMinutes(145);
         failed(AutoPublishMode.REPOST);
         when(publisher.createTweet("local-token", "Prepared body", List.of(), TARGET)).thenReturn("9008");
         service.retry(TARGET, AutoPublishMode.REPOST);
@@ -1715,7 +1716,7 @@ class AutoPublicationReliabilityTest {
         var verified = new AssistantPublishing(store,null).verifyPublication("42", "manual-quote-review",
                 object().put("version",row.path("version").asInt()).put("published",true).put("tweetId","9006"));
         assertEquals("7", verified.path("authorId").asText());
-        clock.advanceMinutes(125);
+        clock.advanceMinutes(145);
         failed(AutoPublishMode.REPOST);
         assertTrue(assertThrows(XDataProviderException.class, () -> service.retry(TARGET,AutoPublishMode.REPOST)).getMessage().contains("16 小时"));
         clock.advanceMinutes(16 * 60);
@@ -1782,7 +1783,7 @@ class AutoPublicationReliabilityTest {
         });
         var request = object().put("clientRequestId", "manual-lost").put("materialId", TARGET).put("commentText", "Manual comment");
         assertThrows(XPublishClient.XPublishException.class, () -> service.publishManualQuote("42", "elidlicom", "source", request));
-        clock.advanceMinutes(125);
+        clock.advanceMinutes(145);
         if (rewrite) service.processAuthorRewriteOnce(get("source", "7"), "42", "elidlicom");
         else service.processAuthorBatch(get("source", "7"), List.of(get("material", TARGET)));
         verify(publisher).createTweet("local-token", "Manual comment", List.of(), TARGET);

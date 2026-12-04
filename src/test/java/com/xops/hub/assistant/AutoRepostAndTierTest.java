@@ -735,7 +735,7 @@ class AutoRepostAndTierTest {
                     AutoRepostService.OWNER_TWEET_MIN_JITTER_MINUTES,
                     AutoRepostService.OWNER_TWEET_MAX_JITTER_MINUTES);
             assertThat(AutoRepostService.resolveOwnerTweetRequiredGapMs(sampleTs))
-                    .isEqualTo((60L + jitter) * 60_000L);
+                    .isEqualTo((120L + jitter) * 60_000L);
         }
 
         ZoneId shanghai = ZoneId.of("Asia/Shanghai");
@@ -786,7 +786,7 @@ class AutoRepostAndTierTest {
             ObjectNode skippedByOwnerGap = gapStore.tx(tx -> tx.get("auto_repost", "2990101"));
             assertThat(skippedByOwnerGap.path("status").asText()).isEqualTo("SKIPPED_COOLDOWN");
             assertThat(skippedByOwnerGap.has("deferredPendingEval")).isFalse();
-            assertThat(skippedByOwnerGap.path("reason").asText()).contains("1小时+" + expectedJitter + "分钟");
+            assertThat(skippedByOwnerGap.path("reason").asText()).contains("2小时+" + expectedJitter + "分钟");
 
             // /evaluate-once also short-circuits with 0 LLM calls while Global CD is active
             ObjectNode evalOnceBlocked = gapServiceWithinWindow.evaluateAuthorOnce("karpathy", mapper.createObjectNode());
@@ -813,7 +813,7 @@ class AutoRepostAndTierTest {
             assertThat(manualRowDec.path("cdShortCircuited").asBoolean()).isFalse();
             assertThat(manualRowDec.path("wouldAutoRepost").asBoolean()).isFalse();
             assertThat(manualRowDec.path("commentText").asText()).isNotBlank();
-            assertThat(manualRowDec.path("reason").asText()).contains("1小时+");
+            assertThat(manualRowDec.path("reason").asText()).contains("2小时+");
         } finally {
             gapServiceWithinWindow.shutdown();
         }
@@ -852,7 +852,7 @@ class AutoRepostAndTierTest {
             return new PiAgentViralJudge.CliResult(0, body, "");
         });
 
-        Clock afterGapClock = Clock.fixed(Instant.ofEpochMilli(ownerLastTweetAt + 81L * 60_000L), shanghai);
+        Clock afterGapClock = Clock.fixed(Instant.ofEpochMilli(ownerLastTweetAt + 141L * 60_000L), shanghai);
         AutoRepostService gapServiceAfterWindow = new AutoRepostService(
                 gapStore, gapCollector, batchCodexJudge, gapOauth, gapPublish, afterGapClock);
         try {
@@ -994,7 +994,7 @@ class AutoRepostAndTierTest {
                 return new PiAgentViralJudge.CliResult(0, outBody, "");
             });
 
-            Clock authorCdOnlyClock = Clock.fixed(Instant.ofEpochMilli(afterGapClock.millis() + 85L * 60_000L), shanghai);
+            Clock authorCdOnlyClock = Clock.fixed(Instant.ofEpochMilli(afterGapClock.millis() + 145L * 60_000L), shanghai);
             AutoRepostService authorCdOnlySvc = new AutoRepostService(
                     gapStore, gapCollector, directPassJudge, gapOauth, gapPublish, authorCdOnlyClock);
             try {
@@ -1223,7 +1223,7 @@ class AutoRepostAndTierTest {
 
         ObjectMapper mapper = new ObjectMapper();
         AssistantStore patrolStore = new AssistantStore(tempDir.resolve("patrol-30m-store"), mapper);
-        Instant nowInstant = ZonedDateTime.of(2026, 11, 26, 9, 30, 0, 0, ZoneId.of("Asia/Shanghai")).toInstant();
+        Instant nowInstant = ZonedDateTime.of(2026, 11, 26, 8, 30, 0, 0, ZoneId.of("Asia/Shanghai")).toInstant();
         Clock clock = Clock.fixed(nowInstant, ZoneId.of("Asia/Shanghai"));
 
         SourceCollector mockSources = mock(SourceCollector.class);
@@ -1319,9 +1319,9 @@ class AutoRepostAndTierTest {
             recentSvc.shutdown();
         }
 
-        // 2) Advance clock 50 minutes (total 92 minutes since @elidlicom's last tweet > 1h + N[1..20]m):
+        // 2) Advance clock 110 minutes (total 152 minutes since @elidlicom's last tweet > 2h + N[1..20]m):
         //    Patrol checks @elidlicom, finds configured quote-repost sources, publishes ONE quote-repost, and stops!
-        Clock idleClock = Clock.fixed(nowInstant.plusSeconds(50 * 60L), ZoneId.of("Asia/Shanghai"));
+        Clock idleClock = Clock.fixed(nowInstant.plusSeconds(110 * 60L), ZoneId.of("Asia/Shanghai"));
         AutoRepostService idleSvc = new AutoRepostService(patrolStore, mockSources, patrolJudge, mockOauth, mockPublish, idleClock);
         try {
             ObjectNode idleResult = idleSvc.runOwnerIdleRepostPatrol();
@@ -1818,8 +1818,8 @@ class AutoRepostAndTierTest {
             slot1Svc.shutdown();
         }
 
-        // 90 minutes later (< 16h): @antigravity is strictly locked for 16 hours after being quote-reposted
-        Instant within16hTime = slot1Time.plusSeconds(90 * 60L);
+        // 150 minutes later (> 2h+20m global CD, < 16h): @antigravity is strictly locked for 16 hours after being quote-reposted
+        Instant within16hTime = slot1Time.plusSeconds(150 * 60L);
         when(mockSources.syncSourceMaterialsForPatrol(any(), anyLong()))
                 .thenReturn(List.of((ObjectNode) srcAndMats.get("m1"), (ObjectNode) srcAndMats.get("m2")));
         AutoRepostService lockedSvc = new AutoRepostService(
@@ -1996,8 +1996,8 @@ class AutoRepostAndTierTest {
             svcLocked.shutdown();
         }
 
-        // Slot 2 (02:40 CST, +90m > 1h+jitter): same account fires AGAIN with second-highest-traffic pure-text 7100006!
-        Instant t2 = t1.plusSeconds(90 * 60L);
+        // Slot 2 (+150m > 2h+jitter): same account fires AGAIN with second-highest-traffic pure-text 7100006!
+        Instant t2 = t1.plusSeconds(150 * 60L);
         AutoRepostService svc2 = new AutoRepostService(
                 store, collector, judge, mockOauth, mockPublish, Clock.fixed(t2, shanghai));
         try {
@@ -2043,7 +2043,7 @@ class AutoRepostAndTierTest {
 
         store.tx(tx -> {
             tx.put("meta", "owner", mapper.createObjectNode().put("bindingSource", "EXPLICIT").put("accountId", "owner-fb").put("username", "elidlicom"));
-            tx.put("meta", "settings", AssistantWorkflow.settings(tx).put("enabled", true).put("postPolishEnabled", false));
+            tx.put("meta", "settings", AssistantWorkflow.settings(tx).put("enabled", true).put("postPolishEnabled", false).put("autoRepostDailyLimit", 5));
             tx.put("source", "src-ds", mapper.createObjectNode()
                     .put("id", "src-ds").put("authorId", "src-ds").put("username", "deepseek_ai")
                     .put("displayName", "DeepSeek").put("status", "ACTIVE").put("intervalMinutes", 5)
@@ -2117,8 +2117,8 @@ class AutoRepostAndTierTest {
             s1.shutdown();
         }
 
-        // 2) Slot 2 (02:30 CST, +90m): @deepseek_ai is strictly locked for 16h (even though 8100002 is MODEL_RELEASE!) -> quotes @claudeai 8200001
-        Instant night1Slot2 = night1Slot1.plusSeconds(90 * 60L);
+        // 2) Slot 2 (+150m > 2h+jitter): @deepseek_ai is strictly locked for 16h (even though 8100002 is MODEL_RELEASE!) -> quotes @claudeai 8200001
+        Instant night1Slot2 = night1Slot1.plusSeconds(150 * 60L);
         AutoRepostService s2 = new AutoRepostService(store, collector, judge, mockOauth, mockPublish, Clock.fixed(night1Slot2, shanghai));
         try {
             ObjectNode r2 = s2.runOwnerIdleRepostPatrol();
@@ -2130,8 +2130,8 @@ class AutoRepostAndTierTest {
             s2.shutdown();
         }
 
-        // 3) Slot 3 (04:00 CST, +180m): BOTH @deepseek_ai and @claudeai are inside 16h lock -> NO_ELIGIBLE_CANDIDATE (ALL_REPOST_SOURCES_IN_16H_LOCK)
-        Instant night1Slot3 = night1Slot1.plusSeconds(180 * 60L);
+        // 3) Slot 3 (+300m): BOTH @deepseek_ai and @claudeai are inside 16h lock -> NO_ELIGIBLE_CANDIDATE (ALL_REPOST_SOURCES_IN_16H_LOCK)
+        Instant night1Slot3 = night1Slot1.plusSeconds(300 * 60L);
         AutoRepostService s3 = new AutoRepostService(store, collector, judge, mockOauth, mockPublish, Clock.fixed(night1Slot3, shanghai));
         try {
             ObjectNode r3 = s3.runOwnerIdleRepostPatrol();
@@ -2191,7 +2191,7 @@ class AutoRepostAndTierTest {
 
         // End-to-end 5-slot sequence: Odd(REPOST) -> Odd(REPOST) -> Forced(REWRITE) -> Even(REWRITE) -> Forced(REPOST)
         ZoneId shanghai = ZoneId.of("Asia/Shanghai");
-        Instant baseTime = ZonedDateTime.of(2026, 11, 27, 1, 10, 0, 0, shanghai).toInstant();
+        Instant baseTime = ZonedDateTime.of(2026, 11, 27, 1, 5, 0, 0, shanghai).toInstant();
         ObjectMapper mapper = new ObjectMapper();
         AssistantStore store = new AssistantStore(tempDir.resolve("order-5slot-store"), mapper);
         TwitterApiIoProvider mockProvider = mock(TwitterApiIoProvider.class);
@@ -2213,7 +2213,7 @@ class AutoRepostAndTierTest {
 
         store.tx(tx -> {
             tx.put("meta", "owner", mapper.createObjectNode().put("bindingSource", "EXPLICIT").put("accountId", "owner-ord").put("username", "elidlicom"));
-            tx.put("meta", "settings", AssistantWorkflow.settings(tx).put("enabled", true).put("postPolishEnabled", false));
+            tx.put("meta", "settings", AssistantWorkflow.settings(tx).put("enabled", true).put("postPolishEnabled", false).put("autoRepostDailyLimit", 5));
             for (int i = 1; i <= 3; i++) {
                 String sid = "src-rp-" + i;
                 String mid = "910000" + i;
@@ -2281,7 +2281,7 @@ class AutoRepostAndTierTest {
         List<String> expectedModes = List.of("REPOST", "REPOST", "REWRITE", "REWRITE", "REPOST");
         List<Boolean> expectedForced = List.of(false, false, true, false, true);
         for (int slot = 0; slot < 5; slot++) {
-            Instant slotTime = baseTime.plusSeconds(slot * 90L * 60L);
+            Instant slotTime = baseTime.plusSeconds(slot * 145L * 60L);
             AutoRepostService svc = new AutoRepostService(store, collector, judge, mockOauth, mockPublish, Clock.fixed(slotTime, shanghai));
             svc.setRandomDrawSupplier(controlledSupplier);
             try {
@@ -2896,8 +2896,8 @@ class AutoRepostAndTierTest {
             assertThat(ruleFailPreview.path("preview").path("wouldAutoRepost").asBoolean()).isFalse();
 
             // Untouched default source (no autoRepostMaxAgeHours, no rule) strictly enforces 1-day (24h) cap
-            // and never triggers 30-day archive fallback during active-hour idle patrol (+2h past last quote).
-            Instant patrolNow = now.plusSeconds(2 * 3600L);
+            // and never triggers 30-day archive fallback during active-hour idle patrol (+3h past last quote).
+            Instant patrolNow = now.plusSeconds(3 * 3600L);
             store.tx(tx -> {
                 tx.put("meta", "owner_latest_tweet", mapper.createObjectNode()
                         .put("accountId", "owner-r").put("username", "elidlicom")
@@ -2934,6 +2934,165 @@ class AutoRepostAndTierTest {
         } finally {
             autoRepost.shutdown();
             collector.stop();
+        }
+    }
+
+    @Test
+    void dailyLimitOfThreeAndTwoHourIntervalExcludeUnlimitedReposts() throws Exception {
+        assertThat(AutoRepostService.DEFAULT_DAILY_LIMIT).isEqualTo(3);
+        assertThat(AutoRepostService.OWNER_TWEET_BASE_INTERVAL_MS).isEqualTo(2L * 60L * 60_000L);
+
+        ObjectMapper mapper = new ObjectMapper();
+        ZoneId shanghai = ZoneId.of("Asia/Shanghai");
+        Instant now = ZonedDateTime.of(2026, 12, 4, 9, 0, 0, 0, shanghai).toInstant();
+        Clock fixedClock = Clock.fixed(now, shanghai);
+        AssistantStore store = new AssistantStore(tempDir.resolve("daily-limit-3-store"), mapper);
+        SourceCollector collector = mock(SourceCollector.class);
+        XOAuthService oauthService = mock(XOAuthService.class);
+        XPublishClient publishClient = mock(XPublishClient.class);
+        when(oauthService.getValidWriteAccessToken("owner-3", false)).thenReturn("write-token");
+        when(publishClient.createTweet(eq("write-token"), anyString(), eq(List.of()), anyString()))
+                .thenReturn("pub-unlimited-5");
+
+        Path fakeCodex = Files.createFile(tempDir.resolve("fake-codex-limit3"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxr-xr-x")));
+        MockEnvironment codexEnv = new MockEnvironment()
+                .withProperty(PiAgentViralJudge.CODEX_CLI_PATH_ENV, fakeCodex.toString())
+                .withProperty(PiAgentViralJudge.BACKEND_ENV, "codex");
+        PiAgentViralJudge judge = new PiAgentViralJudge(
+                mapper,
+                codexEnv,
+                (cmd, stdin, timeout) -> {
+                    if (cmd.contains("login") && cmd.contains("status")) {
+                        return new PiAgentViralJudge.CliResult(0, "Logged in using ChatGPT", "");
+                    }
+                    int outIdx = cmd.indexOf("-o");
+                    String body = cmd.contains("--output-schema")
+                            ? "{\"verdict\":\"VIRAL_REPOST\",\"viralScore\":92,\"factScore\":92,\"trendScore\":90,\"attentionScore\":90,\"accountFit\":true,\"fitScore\":94,\"eventMagnitude\":90,\"publicResonance\":88,\"credibility\":95,\"category\":\"MODEL_RELEASE\",\"summary\":\"新模型发布\",\"reason\":\"重大发布\"}"
+                            : "官方刚发了新版本，核心指标和上线节奏都很明确。";
+                    if (outIdx >= 0 && outIdx + 1 < cmd.size()) {
+                        try {
+                            Files.writeString(Path.of(cmd.get(outIdx + 1)), body);
+                        } catch (Exception ex) {
+                            throw new RuntimeException(ex);
+                        }
+                    }
+                    return new PiAgentViralJudge.CliResult(0, body, "");
+                }
+        );
+
+        ObjectNode limitedSource = store.tx(tx -> {
+            tx.put("meta", "owner", mapper.createObjectNode()
+                    .put("bindingSource", "EXPLICIT").put("accountId", "owner-3").put("username", "elidlicom"));
+            tx.put("meta", "settings", AssistantWorkflow.settings(tx).put("enabled", true));
+            tx.put("meta", "owner_latest_tweet", mapper.createObjectNode()
+                    .put("accountId", "owner-3").put("username", "elidlicom")
+                    .put("latestTweetAt", now.minusSeconds(100 * 60L).toEpochMilli())
+                    .put("checkedAt", now.toEpochMilli())
+                    .put("timelineFetchedAt", now.toEpochMilli()));
+
+            // 4 unlimited auto-reposts published today (both auto_repost rows and publication receipts)
+            for (int i = 1; i <= 4; i++) {
+                String matId = "940000" + i;
+                long ts = now.minusSeconds((300 - i * 20L) * 60L).toEpochMilli();
+                tx.put("auto_repost", matId, mapper.createObjectNode()
+                        .put("id", matId).put("materialId", matId)
+                        .put("ownerAccountId", "owner-3").put("authorId", "src-unlim").put("username", "unlim_src")
+                        .put("unlimitedMode", true).put("status", "PUBLISHED")
+                        .put("publishedTweetId", "unlim-pub-" + i).put("publishedAt", ts));
+                tx.put("publication", "auto-repost-" + matId, mapper.createObjectNode()
+                        .put("id", "auto-repost-" + matId).put("materialId", matId)
+                        .put("ownerAccountId", "owner-3").put("source", "AUTO_QUOTE_REPOST")
+                        .put("unlimitedMode", true).put("status", "PUBLISHED")
+                        .put("publishedTweetId", "unlim-pub-" + i).put("publishedAt", ts));
+            }
+
+            tx.put("source", "src-unlim", mapper.createObjectNode()
+                    .put("id", "src-unlim").put("authorId", "src-unlim")
+                    .put("username", "unlim_src").put("displayName", "UnlimSrc")
+                    .put("status", "ACTIVE").put("autoRepostEnabled", true)
+                    .put("autoRepostUnlimited", true)
+                    .put("autoRepostEnabledAt", now.minusSeconds(3600).toEpochMilli())
+                    .put("autoRepostUnlimitedEnabledAt", now.minusSeconds(3600).toEpochMilli())
+                    .put("autoRepostTextMode", "AI").put("autoRepostMinScore", 70));
+
+            return tx.put("source", "src-limited", mapper.createObjectNode()
+                    .put("id", "src-limited").put("authorId", "src-limited")
+                    .put("username", "limited_src").put("displayName", "LimitedSrc")
+                    .put("status", "ACTIVE").put("autoRepostEnabled", true)
+                    .put("autoRepostEnabledAt", now.minusSeconds(3600).toEpochMilli())
+                    .put("autoRepostTextMode", "AI").put("autoRepostMinScore", 70));
+        });
+
+        // 4 unlimited reposts today must NOT consume the daily quota for regular auto-reposts
+        assertThat(store.<Integer>tx(tx -> AutoRepostService.autoPublicationsToday(tx, now.toEpochMilli()))).isZero();
+
+        AutoRepostService svc = new AutoRepostService(store, collector, judge, oauthService, publishClient, fixedClock);
+        try {
+            // 1. 100 minutes since last owner tweet (< 2h + 1..20m) MUST block regular auto-repost with SKIPPED_COOLDOWN
+            ObjectNode matCooldown = store.tx(tx -> {
+                ObjectNode m = mapper.createObjectNode().put("id", "9400101").put("authorId", "src-limited")
+                        .put("username", "limited_src").put("text", "New AI model release with 2x speed.")
+                        .put("textStatus", "TEXT_ONLY").put("kind", "POST")
+                        .put("publishedAt", now.minusSeconds(120).toEpochMilli());
+                AssistantWorkflow.ingest(tx, m);
+                return tx.get("material", "9400101");
+            });
+            svc.processCandidate(limitedSource, matCooldown);
+            ObjectNode recCooldown = store.tx(tx -> tx.get("auto_repost", "9400101"));
+            assertThat(recCooldown.path("status").asText()).isEqualTo("SKIPPED_COOLDOWN");
+            assertThat(recCooldown.path("reason").asText()).contains("2小时+");
+
+            // 2. Seed 3 regular auto-reposts today + move owner's last tweet beyond 2h+20m -> 4th regular post hits SKIPPED_LIMIT (3)
+            store.tx(tx -> {
+                tx.put("meta", "owner_latest_tweet", mapper.createObjectNode()
+                        .put("accountId", "owner-3").put("username", "elidlicom")
+                        .put("latestTweetAt", now.minusSeconds(180 * 60L).toEpochMilli())
+                        .put("checkedAt", now.toEpochMilli())
+                        .put("timelineFetchedAt", now.toEpochMilli()));
+                for (int i = 1; i <= 3; i++) {
+                    String matId = "940020" + i;
+                    long ts = now.minusSeconds((600 - i * 150L) * 60L).toEpochMilli();
+                    tx.put("auto_repost", matId, mapper.createObjectNode()
+                            .put("id", matId).put("materialId", matId)
+                            .put("ownerAccountId", "owner-3").put("authorId", "other-" + i).put("username", "other_" + i)
+                            .put("status", "PUBLISHED").put("publishedTweetId", "reg-pub-" + i).put("publishedAt", ts));
+                }
+                return null;
+            });
+            assertThat(store.<Integer>tx(tx -> AutoRepostService.autoPublicationsToday(tx, now.toEpochMilli()))).isEqualTo(3);
+
+            ObjectNode matLimit = store.tx(tx -> {
+                ObjectNode m = mapper.createObjectNode().put("id", "9400102").put("authorId", "src-limited")
+                        .put("username", "limited_src").put("text", "Another big AI launch today.")
+                        .put("textStatus", "TEXT_ONLY").put("kind", "POST")
+                        .put("publishedAt", now.minusSeconds(60).toEpochMilli());
+                AssistantWorkflow.ingest(tx, m);
+                return tx.get("material", "9400102");
+            });
+            svc.processCandidate(limitedSource, matLimit);
+            ObjectNode recLimit = store.tx(tx -> tx.get("auto_repost", "9400102"));
+            assertThat(recLimit.path("status").asText()).isEqualTo("SKIPPED_LIMIT");
+            assertThat(recLimit.path("reason").asText()).contains("3 条");
+
+            // 3. Even after 3 regular auto-reposts are reached today, an unlimited source still publishes freely
+            ObjectNode unlimitedSource = store.tx(tx -> tx.get("source", "src-unlim"));
+            ObjectNode matUnlimited = store.tx(tx -> {
+                ObjectNode m = mapper.createObjectNode().put("id", "9400301").put("authorId", "src-unlim")
+                        .put("username", "unlim_src").put("text", "Official release: GPT-6 preview is live now.")
+                        .put("textStatus", "TEXT_ONLY").put("kind", "POST")
+                        .put("publishedAt", now.minusSeconds(30).toEpochMilli());
+                AssistantWorkflow.ingest(tx, m);
+                return tx.get("material", "9400301");
+            });
+            svc.processCandidate(unlimitedSource, matUnlimited);
+            ObjectNode recUnlimited = store.tx(tx -> tx.get("auto_repost", "9400301"));
+            assertThat(recUnlimited.path("status").asText()).isEqualTo("PUBLISHED");
+            // And the newly published unlimited receipt STILL does not increase autoPublicationsToday beyond 3
+            assertThat(store.<Integer>tx(tx -> AutoRepostService.autoPublicationsToday(tx, now.toEpochMilli()))).isEqualTo(3);
+            assertThat(store.<Boolean>tx(tx -> tx.get("publication", "auto-repost-9400301").path("unlimitedMode").asBoolean())).isTrue();
+        } finally {
+            svc.shutdown();
         }
     }
 }

@@ -4204,6 +4204,7 @@
         const globalActive = gNode.active !== undefined
             ? Boolean(gNode.active)
             : Boolean(sourceInfo?.ownerInTweetCooldown);
+        const globalBaseHours = Math.max(1, Number(gNode.baseHours || 2));
         const globalJitter = Number(gNode.jitterMinutes || sourceInfo?.ownerTweetJitterMinutes || 5);
         const globalRemMin = globalActive
             ? Math.max(1, Number(gNode.remainingMinutes || sourceInfo?.ownerCooldownRemainingMinutes || 1))
@@ -4218,13 +4219,13 @@
         const anyActive = globalActive || authorActive;
         let reasonText = "";
         if (globalActive && authorActive) {
-            reasonText = `全局 CD（1小时+${globalJitter}分钟，余约 ${globalRemMin} 分钟）与账号 16h CD（余约 ${authorRemHrs} 小时）均未解除，待 CD 解除后再做判断`;
+            reasonText = `全局 CD（${globalBaseHours}小时+${globalJitter}分钟，余约 ${globalRemMin} 分钟）与账号 16h CD（余约 ${authorRemHrs} 小时）均未解除，待 CD 解除后再做判断`;
         } else if (globalActive) {
-            reasonText = `全局 CD 冷却中（距上一条推文不足 1小时+${globalJitter}分钟，还差约 ${globalRemMin} 分钟），待 CD 解除后再做判断`;
+            reasonText = `全局 CD 冷却中（距上一条推文不足 ${globalBaseHours}小时+${globalJitter}分钟，还差约 ${globalRemMin} 分钟），待 CD 解除后再做判断`;
         } else if (authorActive) {
             reasonText = `账号 CD 冷却中（16 小时内已转载该作者，还差约 ${authorRemHrs} 小时），待 CD 解除后再做判断`;
         }
-        return { globalActive, globalJitter, globalRemMin, authorActive, authorRemMin, authorRemHrs, anyActive, reasonText };
+        return { globalActive, globalBaseHours, globalJitter, globalRemMin, authorActive, authorRemMin, authorRemHrs, anyActive, reasonText };
     }
 
     function renderRepostDualCdBar(sourceInfo = {}) {
@@ -4241,7 +4242,7 @@
             return;
         }
         const globalText = cd.globalActive ? `全局 CD · 余 ${cd.globalRemMin}m` : "全局 CD · 就绪";
-        const globalTitle = `距上一条推文需间隔 1h+${cd.globalJitter}m`;
+        const globalTitle = `距上一条推文需间隔 ${cd.globalBaseHours || 2}h+${cd.globalJitter}m`;
         const globalPill = `<span class="assistant-state ${cd.globalActive ? "running" : "ok"}" title="${escapeHtml(globalTitle)}">${escapeHtml(globalText)}</span>`;
         const authorText = cd.authorActive ? `账号 CD · 余 ${cd.authorRemHrs}h` : "账号 CD · 就绪";
         const authorPill = `<span class="assistant-state ${cd.authorActive ? "running" : "ok"}" title="${escapeHtml("同一作者 16h 内只转 1 条")}">${escapeHtml(authorText)}</span>`;
