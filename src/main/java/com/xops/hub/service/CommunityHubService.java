@@ -1088,7 +1088,9 @@ public class CommunityHubService {
 
     private void retryWorkspace(AssistantStore.WorkspaceRetry job) {
         long now = System.currentTimeMillis();
-        long notBefore = now + twitterApiIoProvider.freeSearchCircuitRemainingMs();
+        long notBefore = now + Math.max(
+                twitterApiIoProvider.freeSearchCircuitRemainingMs(),
+                twitterApiIoProvider.freeTimelineCircuitRemainingMs());
         var fast = paidCapabilityGate == null ? null : paidCapabilityGate.getRetrySnapshot(job.fastKey());
         if (fast != null && fast.state() == PaidCapabilityGate.RetryState.PENDING) {
             notBefore = Math.max(notBefore, Math.max(now + 60_000L, fast.nextRetryAtEpochMs()));
@@ -3020,12 +3022,20 @@ public class CommunityHubService {
         boolean ownerInboundPaused = chosenOwner && usePureFreeSilent && paidCapabilityGate != null
                 && paidCapabilityGate.isExhausted(ownerSilentInboundKey);
         boolean freeSearchCircuitOpen = chosenOwner && usePureFreeSilent && twitterApiIoProvider.isFreeSearchCircuitOpen();
+        boolean freeTimelineCircuitOpen = chosenOwner && usePureFreeSilent && twitterApiIoProvider.isFreeTimelineCircuitOpen();
         // Exhaustion caps fast retries. The next normal tick may resume once the free search circuit has closed.
         boolean skipInboundThisTick = freeSearchCircuitOpen;
         java.util.function.Supplier<TwitterApiIoProvider.SyncOutcome> silentCall = () -> {
             if (inboundOnly) return twitterApiIoProvider.syncFreeInboundHistoryStep(handle, before, 3, uid);
             if (!usePureFreeSilent) {
                 return twitterApiIoProvider.syncStoreSilentHistoryStep(handle, before, 3, uid);
+            }
+            if (freeTimelineCircuitOpen) {
+                if (skipInboundThisTick || ownerInboundPaused) {
+                    return new TwitterApiIoProvider.SyncOutcome(
+                            AccountStore.verifiedCoverageBase(before), false, true, true, 0);
+                }
+                return twitterApiIoProvider.syncFreeInboundHistoryStep(handle, before, 3, uid);
             }
             return skipInboundThisTick
                     ? twitterApiIoProvider.syncStoreSilentHistoryStep(handle, before, 3, uid, true, true)
@@ -3055,23 +3065,48 @@ public class CommunityHubService {
             paidCapabilityGate.markSucceeded(ownerSilentInboundKey);
         }
         if (outcome.degraded() && !outcome.progressed()) {
-            long cooldownUntil = System.currentTimeMillis() + com.xops.hub.provider.PaidCapabilityGate.RETRY_INTERVAL_MS;
+            long searchCircuitRemMs = usePureFreeSilent ? twitterApiIoProvider.freeSearchCircuitRemainingMs() : 0L;
+            long timelineCircuitRemMs = usePureFreeSilent ? twitterApiIoProvider.freeTimelineCircuitRemainingMs() : 0L;
+            long maxCircuitRemMs = Math.max(searchCircuitRemMs, timelineCircuitRemMs);
+            long cooldownUntil = System.currentTimeMillis() + Math.max(
+                    com.xops.hub.provider.PaidCapabilityGate.RETRY_INTERVAL_MS, maxCircuitRemMs);
             silentHistoryDegradedCooldownUntilMs.put(ownerKey, cooldownUntil);
             if (chosenOwner && !inboundOnly && paidCapabilityGate != null) {
-                paidCapabilityGate.scheduleIdempotentRetry(
-                        ownerSilentTimelineKey,
-                        usePureFreeSilent ? "fxtwitter_free_read" : "twitterapi_io_read",
-                        com.xops.hub.provider.PaidCapabilityGate.PRIVILEGED_USERNAME,
-                        uid,
-                        "静默历史回填暂未推进",
-                        () -> {
-                            long delay = usePureFreeSilent ? twitterApiIoProvider.freeSearchCircuitRemainingMs() : 0;
-                            if (delay > 0 && paidCapabilityGate.deferRunningRetry(ownerSilentTimelineKey,
-                                    System.currentTimeMillis() + delay)) return;
-                            silentHistoryDegradedCooldownUntilMs.remove(ownerKey);
-                            runOneSilentTop10HistoryStepNow();
-                        }, false, !usePureFreeSilent
-                );
+                Runnable retryAction = () -> {
+                    long delay = usePureFreeSilent ? Math.max(
+                            twitterApiIoProvider.freeSearchCircuitRemainingMs(),
+                            twitterApiIoProvider.freeTimelineCircuitRemainingMs()) : 0L;
+                    if (delay > 0 && paidCapabilityGate.deferRunningRetry(ownerSilentTimelineKey,
+                            System.currentTimeMillis() + delay)) return;
+                    silentHistoryDegradedCooldownUntilMs.remove(ownerKey);
+                    runOneSilentTop10HistoryStepNow();
+                };
+                long notBefore = maxCircuitRemMs > 0L ? System.currentTimeMillis() + maxCircuitRemMs : 0L;
+                if (freeTimelineCircuitOpen && notBefore > 0L) {
+                    if (!paidCapabilityGate.deferPendingRetry(ownerSilentTimelineKey, notBefore)) {
+                        paidCapabilityGate.scheduleIdempotentRetry(
+                                ownerSilentTimelineKey,
+                                "fxtwitter_free_read",
+                                com.xops.hub.provider.PaidCapabilityGate.PRIVILEGED_USERNAME,
+                                uid,
+                                "静默历史回填暂未推进",
+                                retryAction, false, false
+                        );
+                        paidCapabilityGate.deferPendingRetry(ownerSilentTimelineKey, notBefore);
+                    }
+                } else {
+                    var snapshot = paidCapabilityGate.scheduleIdempotentRetry(
+                            ownerSilentTimelineKey,
+                            usePureFreeSilent ? "fxtwitter_free_read" : "twitterapi_io_read",
+                            com.xops.hub.provider.PaidCapabilityGate.PRIVILEGED_USERNAME,
+                            uid,
+                            "静默历史回填暂未推进",
+                            retryAction, false, !usePureFreeSilent
+                    );
+                    if (notBefore > snapshot.nextRetryAtEpochMs()) {
+                        paidCapabilityGate.deferPendingRetry(ownerSilentTimelineKey, notBefore);
+                    }
+                }
             }
             if (!chosenOwner && twitterApiIoProvider.isBackgroundPaidBudgetExhausted()) {
                 silentHistoryBudgetCooldownUntilMs = cooldownUntil;
@@ -3393,8 +3428,11 @@ public class CommunityHubService {
         long due = paidCapabilityGate.nextRetryTimeMs();
         long searchCircuitRemMs = properties.isFxtwitterEnabled() && twitterApiIoProvider != null
                 ? twitterApiIoProvider.freeSearchCircuitRemainingMs() : 0L;
-        if (searchCircuitRemMs > 0L) {
-            long afterCircuitMs = System.currentTimeMillis() + searchCircuitRemMs + 5_000L;
+        long timelineCircuitRemMs = properties.isFxtwitterEnabled() && twitterApiIoProvider != null
+                ? twitterApiIoProvider.freeTimelineCircuitRemainingMs() : 0L;
+        long circuitRemMs = Math.max(searchCircuitRemMs, timelineCircuitRemMs);
+        if (circuitRemMs > 0L) {
+            long afterCircuitMs = System.currentTimeMillis() + circuitRemMs + 5_000L;
             due = Math.max(due, afterCircuitMs);
         }
         boolean deferred = defer && paidCapabilityGate.deferRunningRetry(key, due);
@@ -3465,8 +3503,9 @@ public class CommunityHubService {
             } catch (RuntimeException ex) {
                 if (ex instanceof XDataProviderException provider && provider.getStatusCode() == 403
                         && PaidCapabilityGate.PAID_FORBIDDEN_MESSAGE.equals(provider.getMessage())
-                        && properties.isFxtwitterEnabled() && twitterApiIoProvider.isFreeSearchCircuitOpen()) {
-                    keepTop50Pending(current, "等待免费搜索退避结束", true);
+                        && properties.isFxtwitterEnabled()
+                        && (twitterApiIoProvider.isFreeSearchCircuitOpen() || twitterApiIoProvider.isFreeTimelineCircuitOpen())) {
+                    keepTop50Pending(current, "等待免费数据源退避结束", true);
                     return false;
                 }
                 if (ex instanceof XDataProviderException provider && Set.of(401, 403, 404, 409).contains(provider.getStatusCode())) {

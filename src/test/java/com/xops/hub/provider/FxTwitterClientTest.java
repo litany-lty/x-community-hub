@@ -557,6 +557,54 @@ class FxTwitterClientTest {
         assertFailed("/twitter/article?tweet_id=101");
     }
 
+    @Test
+    void profile404Preserves404StatusAndCircuitsSupportBackoffAndTimelineUnavailable() throws Exception {
+        // 1. /profile/{user} HTTP 404 preserves status 404 while /status/{id} HTTP 404 keeps 502
+        handler = exchange -> new Reply(404, "{\"code\":404}");
+        assertThatThrownBy(() -> fetch("/twitter/user/info?userName=NoSuchUser", new AtomicBoolean()))
+                .hasCauseInstanceOf(XDataProviderException.class)
+                .satisfies(ex -> assertThat(((XDataProviderException) ex.getCause()).getStatusCode()).isEqualTo(404));
+        assertThatThrownBy(() -> fetch("/twitter/article?tweet_id=404999", new AtomicBoolean()))
+                .hasCauseInstanceOf(XDataProviderException.class)
+                .satisfies(ex -> assertThat(((XDataProviderException) ex.getCause()).getStatusCode()).isEqualTo(502));
+
+        // 2. /search outage exponential backoff: 30m -> 60m -> 120m, reset on resetCircuitForActiveSync
+        handler = exchange -> new Reply(503, "{\"error\":\"unavailable\"}");
+        assertFailed(searchUrl("from:Self", ""));
+        long firstRem = client.searchCircuitRemainingMs();
+        assertThat(firstRem).isBetween(29 * 60_000L, 30 * 60_000L + 1_000L);
+        ReflectionTestUtils.setField(client, "searchDisabledUntilEpochMs", System.currentTimeMillis() - 1_000L);
+        assertFailed(searchUrl("from:Self", ""));
+        long secondRem = client.searchCircuitRemainingMs();
+        assertThat(secondRem).isBetween(59 * 60_000L, 60 * 60_000L + 1_000L);
+        ReflectionTestUtils.setField(client, "searchDisabledUntilEpochMs", System.currentTimeMillis() - 1_000L);
+        assertFailed(searchUrl("from:Self", ""));
+        long thirdRem = client.searchCircuitRemainingMs();
+        assertThat(thirdRem).isBetween(119 * 60_000L, 120 * 60_000L + 1_000L);
+        client.resetCircuitForActiveSync();
+        assertThat(client.isSearchCircuitOpen()).isFalse();
+
+        // 3. /statuses 404 on loopback without "unavailable" does NOT trip timeline circuit
+        handler = exchange -> new Reply(404, "{\"code\":404,\"results\":[],\"cursor\":{\"top\":null,\"bottom\":null}}");
+        assertFailed("/twitter/user/last_tweets?userName=Self");
+        assertThat(client.isTimelineCircuitOpen()).isFalse();
+
+        // 4. /statuses 404 with "unavailable" trips timeline circuit, disables supports(), and admitTimeline throws 503
+        handler = exchange -> new Reply(404, "{\"code\":404,\"results\":[],\"error\":\"unavailable\"}");
+        assertFailed("/twitter/user/last_tweets?userName=Self");
+        assertThat(client.isTimelineCircuitOpen()).isTrue();
+        assertThat(client.timelineCircuitRemainingMs()).isBetween(29 * 60_000L, 30 * 60_000L + 1_000L);
+        assertThat(client.supports("https://paid.example/twitter/user/last_tweets?userName=Self")).isFalse();
+        assertThatThrownBy(() -> ReflectionTestUtils.invokeMethod(client, "admitTimeline", new Object()))
+                .isInstanceOfSatisfying(XDataProviderException.class, ex -> {
+                    assertThat(ex.getStatusCode()).isEqualTo(503);
+                    assertThat(ex.getMessage()).contains("免费公开时间线暂不可用");
+                });
+        client.resetCircuitForActiveSync();
+        assertThat(client.isTimelineCircuitOpen()).isFalse();
+        assertThat(client.supports("https://paid.example/twitter/user/last_tweets?userName=Self")).isTrue();
+    }
+
     private JsonNode fetch(String path, AtomicBoolean started) throws Exception {
         return client.fetchAsync("https://paid.example" + path, Instant.now().plusSeconds(5), started).get(6, TimeUnit.SECONDS);
     }

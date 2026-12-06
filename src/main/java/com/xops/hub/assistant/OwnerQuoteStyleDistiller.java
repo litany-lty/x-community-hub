@@ -179,7 +179,7 @@ public final class OwnerQuoteStyleDistiller {
         if (owner == null) return List.of();
         String ownerId = owner.path("accountId").asText("").strip();
 
-        record RawCandidate(ObjectNode node, String dedupKey, boolean isQuote, long publishedAt) { }
+        record RawCandidate(String id, ObjectNode node, String dedupKey, boolean isQuote, long publishedAt) { }
         Map<String, RawCandidate> byId = new LinkedHashMap<>();
         Set<String> seenText = new LinkedHashSet<>();
 
@@ -194,7 +194,7 @@ public final class OwnerQuoteStyleDistiller {
             if (!seenText.add(cleaned)) continue;
             boolean isQuote = sample.path("isQuote").asBoolean(false)
                     || "QUOTE".equalsIgnoreCase(sample.path("kind").asText(""));
-            byId.put(idKey, new RawCandidate(sample.deepCopy(), cleaned, isQuote, sample.path("publishedAt").asLong(0L)));
+            byId.put(idKey, new RawCandidate(idKey, sample.deepCopy(), cleaned, isQuote, sample.path("publishedAt").asLong(0L)));
         }
 
         if (!ownerId.isBlank()) {
@@ -214,17 +214,19 @@ public final class OwnerQuoteStyleDistiller {
                 ObjectNode copy = hist.deepCopy()
                         .put("textRole", "AUTHOR")
                         .put("isQuote", isQuote);
-                byId.put(idKey, new RawCandidate(copy, cleaned, isQuote, hist.path("publishedAt").asLong(0L)));
+                byId.put(idKey, new RawCandidate(idKey, copy, cleaned, isQuote, hist.path("publishedAt").asLong(0L)));
             }
         }
 
+        Comparator<RawCandidate> order = Comparator.comparingLong(RawCandidate::publishedAt).reversed()
+                .thenComparing(RawCandidate::id, Comparator.reverseOrder());
         List<RawCandidate> quotes = byId.values().stream()
                 .filter(RawCandidate::isQuote)
-                .sorted(Comparator.comparingLong(RawCandidate::publishedAt).reversed())
+                .sorted(order)
                 .toList();
         List<RawCandidate> posts = byId.values().stream()
                 .filter(c -> !c.isQuote())
-                .sorted(Comparator.comparingLong(RawCandidate::publishedAt).reversed())
+                .sorted(order)
                 .toList();
 
         int maxQuotes = Math.max(1, (int) Math.ceil(maxSamples * 0.4));

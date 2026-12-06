@@ -277,4 +277,29 @@ class ReportReadCompensationTest {
             statement.executeUpdate(sql);
         }
     }
+
+    @Test void reportPostBackoffStopsClaimingAndKeepsTombstoneAtMaxAttempts() throws Exception {
+        var store = new AssistantStore(temp, mapper);
+        long now = System.currentTimeMillis();
+        long published = now - 86_400_000L;
+        store.tx(tx -> {
+            tx.put("meta", "owner", mapper.createObjectNode().put("accountId", "123").put("username", "owner").put("bindingSource", "EXPLICIT"));
+            tx.put("history_material", "501", mapper.createObjectNode().put("id", "501").put("authorId", "123").put("publishedAt", published));
+            tx.deferReportPosts("123", Set.of("501"), Set.of(), now);
+            return null;
+        });
+        execute(temp, "UPDATE report_post_backoff SET attempts=" + AssistantStore.MAX_REPORT_POST_ATTEMPTS + ", retry_after=0 WHERE post_id='501'");
+        store.tx(tx -> {
+            assertThat(tx.hasDueReportPosts("123", now)).isFalse();
+            assertThat(tx.claimReportPosts("123", List.of(), now - 10_000L, now, now, 10)).isEmpty();
+            assertThat(tx.missingReportPosts("123", List.of(), published - 1000L, now, now, 10, true)).isEmpty();
+            return null;
+        });
+        try (var db = DriverManager.getConnection("jdbc:sqlite:" + temp.resolve("assistant.sqlite"));
+             var q = db.createStatement();
+             var rs = q.executeQuery("SELECT attempts FROM report_post_backoff WHERE owner_id='123' AND post_id='501'")) {
+            assertThat(rs.next()).isTrue();
+            assertThat(rs.getInt(1)).isEqualTo(AssistantStore.MAX_REPORT_POST_ATTEMPTS);
+        }
+    }
 }

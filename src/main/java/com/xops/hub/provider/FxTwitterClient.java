@@ -40,6 +40,7 @@ public final class FxTwitterClient {
     private static final int MAX_THREAD_LOOKUPS_PER_PAGE = 4;
     private static final long THREAD_LOOKUP_BUDGET_MS = 1500;
     private static final long SEARCH_UNAVAILABLE_COOLDOWN_MS = Duration.ofMinutes(30).toMillis();
+    private static final long MAX_CIRCUIT_COOLDOWN_MS = Duration.ofMinutes(360).toMillis();
     private static final long SEARCH_HTTP_TIMEOUT_MS = 4500L;
     public static final int MAX_INLINE_IDEMPOTENT_RETRIES = 2;
     private static final long MIN_INLINE_RETRY_BUDGET_MS = 900L;
@@ -55,7 +56,13 @@ public final class FxTwitterClient {
     private final ConcurrentHashMap<String, CompletableFuture<Fetched>> inFlightGets = new ConcurrentHashMap<>();
     private volatile long searchDisabledUntilEpochMs = 0L;
     private Object recoveryProbe;
+    private int searchOutageStreak = 0;
     private final java.util.concurrent.atomic.AtomicInteger consecutiveSearchFailures =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private volatile long timelineDisabledUntilEpochMs = 0L;
+    private Object timelineRecoveryProbe;
+    private int timelineOutageStreak = 0;
+    private final java.util.concurrent.atomic.AtomicInteger consecutiveTimelineOutage404s =
             new java.util.concurrent.atomic.AtomicInteger();
 
     public FxTwitterClient(XOpsProperties properties, ObjectMapper mapper, SharedApiExecutor executor) {
@@ -72,7 +79,8 @@ public final class FxTwitterClient {
             Route route = route(paidUrl);
             return switch (route.path()) {
                 case "/twitter/user/info" -> validProfileSelector(route.query().get("userName"));
-                case "/twitter/user/last_tweets" -> validProfileSelector(route.query().get("userName"))
+                case "/twitter/user/last_tweets" -> !isTimelineCircuitOpen()
+                        && validProfileSelector(route.query().get("userName"))
                         && (route.query().getOrDefault("cursor", "").isEmpty()
                             || route.query().get("cursor").startsWith(CURSOR_PREFIX));
                 case "/twitter/user/mentions" -> !isSearchCircuitOpen()
@@ -192,7 +200,9 @@ public final class FxTwitterClient {
             }
         }
         boolean searchPath = path.startsWith("/search?");
+        boolean statusesPathOuter = path.startsWith("/profile/") && path.contains("/statuses");
         Object searchAttempt = searchPath ? new Object() : null;
+        Object timelineAttempt = statusesPathOuter ? new Object() : null;
         CompletableFuture<Fetched> future = executor.submitAsync(() -> {
             boolean statusesPath = path.startsWith("/profile/") && path.contains("/statuses");
             boolean loopbackBase = isLoopbackBaseUrl(base);
@@ -221,8 +231,9 @@ public final class FxTwitterClient {
                     if (timeLeft <= 0) throw lastFailure;
                 }
 
-                // Another search may have opened the circuit while this request was queued or backing off.
+                // Another search/timeline may have opened the circuit while this request was queued or backing off.
                 if (searchPath) admitSearch(searchAttempt);
+                if (statusesPath) admitTimeline(timelineAttempt);
                 HttpRequest request = HttpRequest.newBuilder(URI.create(canonicalGetKey))
                         .timeout(Duration.ofMillis(Math.min(requestCapMs, timeLeft)))
                         .header("Accept", "application/json").header("User-Agent", USER_AGENT).GET().build();
@@ -240,13 +251,26 @@ public final class FxTwitterClient {
                         if (searchUnavailable) {
                             tripSearchCircuit("HTTP " + code);
                         }
-                        lastFailure = new XDataProviderException(code == 503 ? 503 : 502, "公开数据服务暂不可用（HTTP " + code + "）");
+                        int failureStatus = (code == 503) ? 503
+                                : (!statusesPath && path.startsWith("/profile/") && code == 404) ? 404
+                                : 502;
+                        lastFailure = new XDataProviderException(failureStatus, "公开数据服务暂不可用（HTTP " + code + "）");
                         boolean transientStatuses404 = statusesPath && code == 404 && isTransientTimeline404(response.body());
                         boolean transientHttp = !searchUnavailable
                                 && (code == 429 || code == 500 || code == 502 || code == 503 || code == 504 || transientStatuses404);
                         if (transientHttp && attempt < MAX_INLINE_IDEMPOTENT_RETRIES
                                 && Duration.between(Instant.now(), deadline).toMillis() >= MIN_INLINE_RETRY_BUDGET_MS) {
                             continue;
+                        }
+                        if (transientStatuses404 && attempt >= MAX_INLINE_IDEMPOTENT_RETRIES) {
+                            String respBody = response.body();
+                            boolean explicitUnavailable = respBody != null && respBody.toLowerCase(Locale.ROOT).contains("unavailable");
+                            if (!loopbackBase || explicitUnavailable) {
+                                if ((loopbackBase && explicitUnavailable)
+                                        || (!loopbackBase && (timelineOutageStreak > 0 || consecutiveTimelineOutage404s.incrementAndGet() >= 2))) {
+                                    tripTimelineCircuit("HTTP 404");
+                                }
+                            }
                         }
                         throw lastFailure;
                     }
@@ -268,6 +292,7 @@ public final class FxTwitterClient {
                         throw lastFailure;
                     }
                     if (searchPath) recordSearchSuccess();
+                    if (statusesPath) recordTimelineSuccess();
                     log.debug("FxTwitter {} read succeeded", path.startsWith("/profile/") ? "profile"
                             : path.startsWith("/status/") ? "status" : path.startsWith("/thread/") ? "thread" : "search");
                     return new Fetched(json, observedAt);
@@ -290,6 +315,7 @@ public final class FxTwitterClient {
             throw lastFailure != null ? lastFailure : invalid("公开数据服务暂不可用");
         });
         if (searchPath) future.whenComplete((ignored, err) -> releaseSearchProbe(searchAttempt));
+        if (statusesPathOuter) future.whenComplete((ignored, err) -> releaseTimelineProbe(timelineAttempt));
         if (onStarted == null) {
             inFlightGets.put(canonicalGetKey, future);
             future.whenComplete((ignored, err) -> inFlightGets.remove(canonicalGetKey, future));
@@ -309,6 +335,17 @@ public final class FxTwitterClient {
         return Math.max(0L, rem);
     }
 
+    boolean isTimelineCircuitOpen() {
+        return timelineCircuitRemainingMs() > 0L;
+    }
+
+    long timelineCircuitRemainingMs() {
+        long until = timelineDisabledUntilEpochMs;
+        if (until <= 0L) return 0L;
+        long rem = until - System.currentTimeMillis();
+        return Math.max(0L, rem);
+    }
+
     private synchronized void admitSearch(Object attempt) {
         if (isSearchCircuitOpen() || (recoveryProbe != null && recoveryProbe != attempt)) {
             throw new XDataProviderException(503, "免费公开搜索暂不可用，已保留当前进度");
@@ -321,23 +358,64 @@ public final class FxTwitterClient {
         if (recoveryProbe == attempt) recoveryProbe = null;
     }
 
-    /** Re-opens free /search circuit when an explicit new active sync is triggered so transient outages never lock out permanently. */
-    public synchronized void resetCircuitForActiveSync() {
+    private synchronized void admitTimeline(Object attempt) {
+        if (isTimelineCircuitOpen() || (timelineRecoveryProbe != null && timelineRecoveryProbe != attempt)) {
+            throw new XDataProviderException(503, "免费公开时间线暂不可用，已保留当前进度");
+        }
+        if (timelineDisabledUntilEpochMs != 0L) timelineRecoveryProbe = attempt;
+    }
+
+    private synchronized void releaseTimelineProbe(Object attempt) {
+        if (timelineRecoveryProbe == attempt) timelineRecoveryProbe = null;
+    }
+
+    private synchronized void resetSearchCircuit() {
         recoveryProbe = null;
         consecutiveSearchFailures.set(0);
+        searchOutageStreak = 0;
         searchDisabledUntilEpochMs = 0L;
+    }
+
+    private synchronized void resetTimelineCircuit() {
+        timelineRecoveryProbe = null;
+        consecutiveTimelineOutage404s.set(0);
+        timelineOutageStreak = 0;
+        timelineDisabledUntilEpochMs = 0L;
+    }
+
+    /** Re-opens free /search and /statuses circuits when an explicit new active sync is triggered so transient outages never lock out permanently. */
+    public synchronized void resetCircuitForActiveSync() {
+        resetSearchCircuit();
+        resetTimelineCircuit();
     }
 
     private synchronized void recordSearchSuccess() {
         // A response already in flight must not undo a more recent outage.
-        if (!isSearchCircuitOpen()) resetCircuitForActiveSync();
+        if (!isSearchCircuitOpen()) resetSearchCircuit();
+    }
+
+    private synchronized void recordTimelineSuccess() {
+        if (!isTimelineCircuitOpen()) resetTimelineCircuit();
     }
 
     private synchronized void tripSearchCircuit(String reason) {
         long now = System.currentTimeMillis();
         if (searchDisabledUntilEpochMs > now) return;
-        searchDisabledUntilEpochMs = now + SEARCH_UNAVAILABLE_COOLDOWN_MS;
-        log.warn("FxTwitter /search unavailable ({}); bypassing free search for 30m", reason);
+        long cooldownMs = Math.min(MAX_CIRCUIT_COOLDOWN_MS, SEARCH_UNAVAILABLE_COOLDOWN_MS << Math.min(searchOutageStreak, 4));
+        searchOutageStreak++;
+        consecutiveSearchFailures.set(0);
+        searchDisabledUntilEpochMs = now + cooldownMs;
+        log.warn("FxTwitter /search unavailable ({}); bypassing free search for {}m", reason, cooldownMs / 60_000L);
+    }
+
+    private synchronized void tripTimelineCircuit(String reason) {
+        long now = System.currentTimeMillis();
+        if (timelineDisabledUntilEpochMs > now) return;
+        long cooldownMs = Math.min(MAX_CIRCUIT_COOLDOWN_MS, SEARCH_UNAVAILABLE_COOLDOWN_MS << Math.min(timelineOutageStreak, 4));
+        timelineOutageStreak++;
+        consecutiveTimelineOutage404s.set(0);
+        timelineDisabledUntilEpochMs = now + cooldownMs;
+        log.warn("FxTwitter /statuses unavailable ({}); bypassing free timeline for {}m", reason, cooldownMs / 60_000L);
     }
 
     private static boolean isSearchUpstreamUnavailable(int statusCode, String body, boolean loopbackBase) {

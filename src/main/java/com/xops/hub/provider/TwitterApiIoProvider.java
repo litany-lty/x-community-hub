@@ -325,6 +325,14 @@ public class TwitterApiIoProvider {
         return fxTwitterClient.searchCircuitRemainingMs();
     }
 
+    public boolean isFreeTimelineCircuitOpen() {
+        return fxTwitterClient.isTimelineCircuitOpen();
+    }
+
+    public long freeTimelineCircuitRemainingMs() {
+        return fxTwitterClient.timelineCircuitRemainingMs();
+    }
+
     public boolean canReadInboundForFree(String cursor) {
         String baseUrl = trimTrailingSlash(properties.getTwitterapiIoBaseUrl());
         String safeCursor = cursor == null ? "" : cursor.trim();

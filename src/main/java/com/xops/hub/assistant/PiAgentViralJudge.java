@@ -599,6 +599,10 @@ public class PiAgentViralJudge {
         return "";
     }
 
+    ChatGptOAuthTextModelClient.ModelSpec resolveSupportedCodexSpec(ChatGptOAuthTextModelClient.ModelSpec spec) {
+        return ChatGptOAuthTextModelClient.resolveSupportedCodexSpec(spec, resolveCodexHome(environment), mapper);
+    }
+
     static String resolvePiAgentDir(Environment environment) {
         String explicit = environment == null ? "" : environment.getProperty(PI_AGENT_DIR_ENV, "").strip();
         if (!explicit.isBlank()) return explicit;
@@ -1665,8 +1669,8 @@ public class PiAgentViralJudge {
     private String runCodexBatchEvaluation(AccountBatchInput batchInput) {
         String binary = resolveCodexBinary();
         String rawModel = environment == null ? "" : environment.getProperty("X_CONTENT_ASSISTANT_CODEX_MODEL", "").strip();
-        ChatGptOAuthTextModelClient.ModelSpec spec = ChatGptOAuthTextModelClient.parseModelSpec(rawModel);
-        String modelId = ChatGptOAuthTextModelClient.effectiveCodexModelId(spec);
+        ChatGptOAuthTextModelClient.ModelSpec spec = resolveSupportedCodexSpec(ChatGptOAuthTextModelClient.parseModelSpec(rawModel));
+        String modelId = spec.modelId();
         Path workDir = null;
         try {
             workDir = Files.createTempDirectory("xops-viral-batch-");
@@ -1698,7 +1702,8 @@ public class PiAgentViralJudge {
             }
             if (result.exitCode() != 0) {
                 String err = !result.stderr().isBlank() ? result.stderr() : result.stdout();
-                throw new IllegalStateException("Codex CLI (ChatGPT OAuth) 账号合并判定异常：" + truncate(err, 200));
+                throw new IllegalStateException("Codex CLI (ChatGPT OAuth) 账号合并判定异常："
+                        + ChatGptOAuthTextModelClient.summarizeCliError(err, 200));
             }
             return result.stdout();
         } catch (IOException ioe) {
@@ -1920,8 +1925,8 @@ public class PiAgentViralJudge {
     private String runCodexEvaluation(EvaluationInput input) {
         String binary = resolveCodexBinary();
         String rawModel = resolveRequestedChatGptWriterModel(input);
-        ChatGptOAuthTextModelClient.ModelSpec spec = ChatGptOAuthTextModelClient.parseModelSpec(rawModel);
-        String modelId = ChatGptOAuthTextModelClient.effectiveCodexModelId(spec);
+        ChatGptOAuthTextModelClient.ModelSpec spec = resolveSupportedCodexSpec(ChatGptOAuthTextModelClient.parseModelSpec(rawModel));
+        String modelId = spec.modelId();
         Path workDir = null;
         try {
             workDir = Files.createTempDirectory("xops-viral-judge-");
@@ -1953,7 +1958,8 @@ public class PiAgentViralJudge {
             }
             if (result.exitCode() != 0) {
                 String err = !result.stderr().isBlank() ? result.stderr() : result.stdout();
-                throw new IllegalStateException("Codex CLI (ChatGPT OAuth) 判定异常：" + truncate(err, 200));
+                throw new IllegalStateException("Codex CLI (ChatGPT OAuth) 判定异常："
+                        + ChatGptOAuthTextModelClient.summarizeCliError(err, 200));
             }
             return result.stdout();
         } catch (IOException ioe) {
@@ -1966,10 +1972,13 @@ public class PiAgentViralJudge {
     private String runCodexQuoteWriter(EvaluationInput input) {
         String binary = resolveCodexBinary();
         String rawWriterModel = resolveRequestedChatGptWriterModel(input);
-        ChatGptOAuthTextModelClient.ModelSpec spec = ChatGptOAuthTextModelClient.parseModelSpec(rawWriterModel);
-        String modelId = ChatGptOAuthTextModelClient.effectiveCodexModelId(spec);
+        ChatGptOAuthTextModelClient.ModelSpec parsedSpec = ChatGptOAuthTextModelClient.parseModelSpec(rawWriterModel);
         boolean explicitEffort = rawWriterModel.matches("(?i).*[\\s@:]+(minimal|low|medium|high|xhigh|ultra|max)$");
-        String effort = explicitEffort ? spec.reasoningEffort() : "medium";
+        String baseEffort = explicitEffort ? parsedSpec.reasoningEffort() : "medium";
+        ChatGptOAuthTextModelClient.ModelSpec spec = resolveSupportedCodexSpec(
+                new ChatGptOAuthTextModelClient.ModelSpec(parsedSpec.modelId(), baseEffort));
+        String modelId = spec.modelId();
+        String effort = spec.reasoningEffort();
         Path workDir = null;
         try {
             workDir = Files.createTempDirectory("xops-quote-writer-");
@@ -2001,7 +2010,8 @@ public class PiAgentViralJudge {
             }
             if (result.exitCode() != 0) {
                 String err = !result.stderr().isBlank() ? result.stderr() : result.stdout();
-                throw new IllegalStateException("Codex CLI (ChatGPT OAuth) 转发语生成异常：" + truncate(err, 200));
+                throw new IllegalStateException("Codex CLI (ChatGPT OAuth) 转发语生成异常："
+                        + ChatGptOAuthTextModelClient.summarizeCliError(err, 200));
             }
             return result.stdout();
         } catch (IOException ioe) {
@@ -2053,10 +2063,13 @@ public class PiAgentViralJudge {
     private String runCodexQuotePolisher(EvaluationInput input, String firstDraft, String polishPrompt) {
         String binary = resolveCodexBinary();
         String rawWriterModel = resolveRequestedChatGptWriterModel(input);
-        ChatGptOAuthTextModelClient.ModelSpec spec = ChatGptOAuthTextModelClient.parseModelSpec(rawWriterModel);
-        String modelId = ChatGptOAuthTextModelClient.effectiveCodexModelId(spec);
+        ChatGptOAuthTextModelClient.ModelSpec parsedSpec = ChatGptOAuthTextModelClient.parseModelSpec(rawWriterModel);
         boolean explicitEffort = rawWriterModel.matches("(?i).*[\\s@:]+(minimal|low|medium|high|xhigh|ultra|max)$");
-        String effort = explicitEffort ? spec.reasoningEffort() : "medium";
+        String baseEffort = explicitEffort ? parsedSpec.reasoningEffort() : "medium";
+        ChatGptOAuthTextModelClient.ModelSpec spec = resolveSupportedCodexSpec(
+                new ChatGptOAuthTextModelClient.ModelSpec(parsedSpec.modelId(), baseEffort));
+        String modelId = spec.modelId();
+        String effort = spec.reasoningEffort();
         Path workDir = null;
         try {
             workDir = Files.createTempDirectory("xops-quote-polish-");
@@ -2086,7 +2099,8 @@ public class PiAgentViralJudge {
             }
             if (result.exitCode() != 0) {
                 String err = !result.stderr().isBlank() ? result.stderr() : result.stdout();
-                throw new IllegalStateException("Codex CLI (ChatGPT OAuth) 二次改写异常：" + truncate(err, 200));
+                throw new IllegalStateException("Codex CLI (ChatGPT OAuth) 二次改写异常："
+                        + ChatGptOAuthTextModelClient.summarizeCliError(err, 200));
             }
             return result.stdout();
         } catch (IOException ioe) {
@@ -2349,6 +2363,7 @@ public class PiAgentViralJudge {
             }
         }
         pb.environment().put("NO_COLOR", "1");
+        pb.environment().put("HOME", resolveUsableHome(pb.environment().get("HOME"), codexHome));
         if (codexHome != null && !codexHome.isBlank()) {
             pb.environment().put("CODEX_HOME", codexHome);
         }
@@ -2830,13 +2845,34 @@ public class PiAgentViralJudge {
         }
     }
 
+    static String resolveUsableHome(String currentHome, String codexHome) {
+        if (currentHome != null && !currentHome.isBlank()) {
+            try {
+                Path p = Path.of(currentHome.strip());
+                if (Files.isDirectory(p) && Files.isReadable(p)) {
+                    return currentHome;
+                }
+            } catch (Exception ignored) { }
+        }
+        if (codexHome != null && !codexHome.isBlank()) {
+            try {
+                Path parent = Path.of(codexHome.strip()).toAbsolutePath().normalize().getParent();
+                if (parent != null && Files.isDirectory(parent) && Files.isReadable(parent)) {
+                    return parent.toString();
+                }
+            } catch (Exception ignored) { }
+        }
+        String tmp = System.getProperty("java.io.tmpdir", "/tmp");
+        return (tmp != null && !tmp.isBlank()) ? tmp : "/tmp";
+    }
+
     private String runCodexGenericStructured(String schemaJson, String systemPrompt, String userPrompt, String rawModelOverride) {
         String binary = resolveCodexBinary();
         String rawModel = (rawModelOverride != null && !rawModelOverride.isBlank())
                 ? rawModelOverride.strip()
                 : resolveRequestedChatGptWriterModel(null);
-        ChatGptOAuthTextModelClient.ModelSpec spec = ChatGptOAuthTextModelClient.parseModelSpec(rawModel);
-        String modelId = ChatGptOAuthTextModelClient.effectiveCodexModelId(spec);
+        ChatGptOAuthTextModelClient.ModelSpec spec = resolveSupportedCodexSpec(ChatGptOAuthTextModelClient.parseModelSpec(rawModel));
+        String modelId = spec.modelId();
         Path workDir = null;
         try {
             workDir = Files.createTempDirectory("xops-rewrite-judge-");
@@ -2861,7 +2897,8 @@ public class PiAgentViralJudge {
             }
             if (result.exitCode() != 0) {
                 String err = !result.stderr().isBlank() ? result.stderr() : result.stdout();
-                throw new IllegalStateException("Codex CLI (ChatGPT OAuth) 洗稿判定异常：" + truncate(err, 200));
+                throw new IllegalStateException("Codex CLI (ChatGPT OAuth) 洗稿判定异常："
+                        + ChatGptOAuthTextModelClient.summarizeCliError(err, 200));
             }
             return result.stdout();
         } catch (IOException ioe) {
@@ -2920,10 +2957,13 @@ public class PiAgentViralJudge {
         String rawModel = (rawModelOverride != null && !rawModelOverride.isBlank())
                 ? rawModelOverride.strip()
                 : resolveRequestedChatGptWriterModel(null);
-        ChatGptOAuthTextModelClient.ModelSpec spec = ChatGptOAuthTextModelClient.parseModelSpec(rawModel);
-        String modelId = ChatGptOAuthTextModelClient.effectiveCodexModelId(spec);
+        ChatGptOAuthTextModelClient.ModelSpec parsedSpec = ChatGptOAuthTextModelClient.parseModelSpec(rawModel);
         boolean explicitEffort = rawModel.matches("(?i).*[\\s@:]+(minimal|low|medium|high|xhigh|ultra|max)$");
-        String effort = explicitEffort ? spec.reasoningEffort() : "medium";
+        String baseEffort = explicitEffort ? parsedSpec.reasoningEffort() : "medium";
+        ChatGptOAuthTextModelClient.ModelSpec spec = resolveSupportedCodexSpec(
+                new ChatGptOAuthTextModelClient.ModelSpec(parsedSpec.modelId(), baseEffort));
+        String modelId = spec.modelId();
+        String effort = spec.reasoningEffort();
         Path workDir = null;
         try {
             workDir = Files.createTempDirectory("xops-rewrite-writer-");
@@ -2945,7 +2985,8 @@ public class PiAgentViralJudge {
             }
             if (result.exitCode() != 0) {
                 String err = !result.stderr().isBlank() ? result.stderr() : result.stdout();
-                throw new IllegalStateException("Codex CLI (ChatGPT OAuth) 洗稿生成异常：" + truncate(err, 200));
+                throw new IllegalStateException("Codex CLI (ChatGPT OAuth) 洗稿生成异常："
+                        + ChatGptOAuthTextModelClient.summarizeCliError(err, 200));
             }
             return result.stdout();
         } catch (IOException ioe) {

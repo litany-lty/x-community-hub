@@ -353,6 +353,70 @@ class PiAgentAndOAuthHardeningTest {
         }
     }
 
+    @Test
+    void codexHardeningResolvesHomeFallbackUnsupportedModelsCliErrorsAndStableStyleOrder(@TempDir Path tempDir) throws Exception {
+        // 1(a) Unreadable/non-existent HOME falls back to codexHome parent, else tmpdir
+        Path appRoot = Files.createDirectories(tempDir.resolve("opt-hub"));
+        Path codexHome = Files.createDirectories(appRoot.resolve(".codex"));
+        assertThat(PiAgentViralJudge.resolveUsableHome(tempDir.resolve("missing-home").toString(), codexHome.toString()))
+                .isEqualTo(appRoot.toString());
+        assertThat(PiAgentViralJudge.resolveUsableHome(appRoot.toString(), codexHome.toString()))
+                .isEqualTo(appRoot.toString());
+        assertThat(PiAgentViralJudge.resolveUsableHome("", tempDir.resolve("no-parent/nested").toString()))
+                .isEqualTo(System.getProperty("java.io.tmpdir", "/tmp"));
+
+        // 1(b) models_cache.json absent keeps gpt-6.2-astra; present falls back & adjusts reasoning effort
+        var requestedAstra = ChatGptOAuthTextModelClient.parseModelSpec("gpt-6.2-astra minimal");
+        assertThat(ChatGptOAuthTextModelClient.resolveSupportedCodexSpec(requestedAstra, codexHome.toString(), mapper))
+                .isEqualTo(new ChatGptOAuthTextModelClient.ModelSpec("gpt-6.2-astra", "minimal"));
+        Files.writeString(codexHome.resolve("models_cache.json"), """
+                {
+                  "models": [
+                    {"slug": "codex-auto-review", "visibility": "list"},
+                    {"slug": "hidden-model", "visibility": "hide"},
+                    {"slug": "gpt-6-luna", "visibility": "list", "default_reasoning_level": "medium",
+                     "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}]}
+                  ]
+                }
+                """, StandardCharsets.UTF_8);
+        assertThat(ChatGptOAuthTextModelClient.resolveSupportedCodexSpec(requestedAstra, codexHome.toString(), mapper))
+                .isEqualTo(new ChatGptOAuthTextModelClient.ModelSpec("gpt-6-luna", "low"));
+
+        // 1(c) summarizeCliError strips banner/skills-root noise and retains tail real error
+        String noisyStderr = """
+                2026-12-06 ERROR codex_skills_extension::loader::host: failed to walk skills root file:///home/xops/.agents/skills: Permission denied (os error 13)
+                OpenAI Codex v0.172.0
+                --------
+                workdir: /tmp/xops-chatgpt-text-1
+                model: gpt-6.2-astra
+                provider: openai
+                --------
+                %s
+                ERROR: The model `gpt-6.2-astra` does not exist or you do not have access to it.
+                """.formatted("prompt-context ".repeat(25));
+        String summarized = ChatGptOAuthTextModelClient.summarizeCliError(noisyStderr, 180);
+        assertThat(summarized).hasSizeLessThanOrEqualTo(180);
+        assertThat(summarized).doesNotContain("failed to walk skills root", "OpenAI Codex v0.172.0", "workdir:");
+        assertThat(summarized).contains("ERROR: The model `gpt-6.2-astra` does not exist");
+
+        // 2. OwnerQuoteStyleDistiller keeps deterministic order when publishedAt ties
+        AssistantStore storeA = new AssistantStore(tempDir.resolve("style-a"), mapper);
+        AssistantStore storeB = new AssistantStore(tempDir.resolve("style-b"), mapper);
+        long sameTs = 1_700_000_000_000L;
+        ObjectNode owner = mapper.createObjectNode().put("accountId", "u1").put("username", "owner").put("bindingSource", "EXPLICIT");
+        ObjectNode s1 = mapper.createObjectNode().put("id", "101").put("authorId", "u1").put("textRole", "AUTHOR")
+                .put("kind", "POST").put("text", "First post with sufficient length for style sample").put("publishedAt", sameTs);
+        ObjectNode s2 = mapper.createObjectNode().put("id", "102").put("authorId", "u1").put("textRole", "AUTHOR")
+                .put("kind", "POST").put("text", "Second post with sufficient length for style sample").put("publishedAt", sameTs);
+        storeA.tx(tx -> { tx.put("meta", "owner", owner); tx.put("style_sample", "101", s1); tx.put("style_sample", "102", s2); return null; });
+        storeB.tx(tx -> { tx.put("meta", "owner", owner); tx.put("style_sample", "102", s2); tx.put("style_sample", "101", s1); return null; });
+        List<String> orderA = storeA.tx(tx -> OwnerQuoteStyleDistiller.collectOwnerAuthoredSamples(tx, 10)).stream()
+                .map(n -> n.path("id").asText()).toList();
+        List<String> orderB = storeB.tx(tx -> OwnerQuoteStyleDistiller.collectOwnerAuthoredSamples(tx, 10)).stream()
+                .map(n -> n.path("id").asText()).toList();
+        assertThat(orderA).containsExactly("102", "101").isEqualTo(orderB);
+    }
+
     private static Path writeExecutable(Path path, String content) throws Exception {
         Files.writeString(path, content, StandardCharsets.UTF_8);
         Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rwxr-xr-x"));

@@ -504,6 +504,63 @@ class PostDeployRegressionFixTest {
         assertThat(snap.nextRetryAtEpochMs()).isEqualTo(clock.millis() + 30 * 60_000L);
     }
 
+    @Test
+    void silentHistoryAndTop50DeferPastOpenTimelineCircuitWithoutSpammingFreeTimeline(@TempDir Path dir) throws Exception {
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+        AtomicInteger freeTimelineHits = new AtomicInteger();
+        HttpServer freeServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        freeServer.createContext("/2/profile/", ex -> {
+            freeTimelineHits.incrementAndGet();
+            byte[] err = "{\"code\":404,\"results\":[],\"error\":\"unavailable\"}".getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(404, err.length);
+            try (var out = ex.getResponseBody()) { out.write(err); }
+        });
+        freeServer.start();
+
+        XOpsProperties props = new XOpsProperties();
+        props.setDiskCacheDir(dir.toString());
+        props.setFxtwitterEnabled(true);
+        props.setFxtwitterBaseUrl("http://127.0.0.1:" + freeServer.getAddress().getPort() + "/2");
+        props.setTop50AutoSyncEnabled(false);
+        props.setTop10SilentHistoryEnabled(false);
+
+        SharedApiExecutor pool = new SharedApiExecutor(props);
+        MutableClock clock = new MutableClock(now.toEpochMilli(), ZoneOffset.UTC);
+        PaidCapabilityGate gate = new PaidCapabilityGate(clock);
+        TwitterApiIoProvider provider = new TwitterApiIoProvider(props, mapper, pool, new UpstreamBudgetGuard(props, false));
+        CommunityHubService hub = new CommunityHubService(
+                props, new DemoXDataProvider(), provider, new OfficialXApiV2Provider(props, mapper, pool), mapper);
+        ReflectionTestUtils.setField(hub, "paidCapabilityGate", gate);
+        try {
+            // Trip both timeline and search circuits on the free client
+            Object fxClient = ReflectionTestUtils.getField(provider, "fxTwitterClient");
+            long circuitEnd = System.currentTimeMillis() + 30 * 60_000L;
+            ReflectionTestUtils.setField(fxClient, "timelineDisabledUntilEpochMs", circuitEnd);
+            ReflectionTestUtils.setField(fxClient, "searchDisabledUntilEpochMs", circuitEnd);
+            assertThat(provider.isFreeTimelineCircuitOpen()).isTrue();
+            assertThat(provider.freeTimelineCircuitRemainingMs()).isGreaterThan(20 * 60_000L);
+
+            XUserSummary owner = new XUserSummary(ARCHIVE_ACCOUNT_ID, "elidlicom", "Owner", "", "", true, 10, 10, 1, "2020");
+            AccountStore.StoredAccount seed = AccountStore.merge(
+                    null, owner, now.minus(Duration.ofHours(1)), List.of(), List.of(),
+                    List.of(new long[]{now.minus(Duration.ofDays(2)).getEpochSecond(), now.minus(Duration.ofHours(1)).getEpochSecond()}),
+                    List.of(new long[]{now.minus(Duration.ofDays(2)).getEpochSecond(), now.minus(Duration.ofHours(1)).getEpochSecond()}),
+                    null, Map.of());
+            AccountStore.write(dir.resolve("users/by-id/" + ARCHIVE_ACCOUNT_ID + "/store_v" + AccountStore.VERSION + ".json.gz"), seed, mapper);
+
+            boolean progressed = Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(hub, "refreshSilentHistory"));
+            assertThat(progressed).isFalse();
+            assertThat(freeTimelineHits.get()).isZero();
+            var timelineRetry = gate.getRetrySnapshot("silent-history:elidlicom");
+            assertThat(timelineRetry).isNotNull();
+            assertThat(timelineRetry.nextRetryAtEpochMs()).isGreaterThan(clock.millis() + 20 * 60_000L);
+        } finally {
+            hub.stopBackgroundRefreshes();
+            pool.shutdown();
+            freeServer.stop(0);
+        }
+    }
+
     private ObjectNode fxUser(String id, String handle, int followers, int following, int statuses) {
         return mapper.createObjectNode()
                 .put("id", id)

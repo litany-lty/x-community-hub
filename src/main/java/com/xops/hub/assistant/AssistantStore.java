@@ -23,6 +23,7 @@ import java.util.function.Function;
 public class AssistantStore {
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(AssistantStore.class);
     public static final long READ_RETRY_LEASE_MS = Duration.ofMinutes(3).toMillis();
+    public static final int MAX_REPORT_POST_ATTEMPTS = 6;
     private static final long FIRST_READ_RETRY_MS = Duration.ofMinutes(10).toMillis();
     // attempts counts actual failed reads, starting at one. Parking a claim does not increment it.
     private static final String NEXT_READ_DELAY_SQL =
@@ -1084,9 +1085,9 @@ public class AssistantStore {
                       AND length(r.id) BETWEEN 1 AND 20 AND r.id NOT GLOB '*[^0-9]*'
                       AND r.id NOT IN (SELECT value FROM json_each(?))
                       AND NOT EXISTS (SELECT 1 FROM report_post_backoff b
-                          WHERE b.owner_id=? AND b.post_id=r.id AND (?=0 OR b.retry_after>? OR b.lease_until>?))
+                          WHERE b.owner_id=? AND b.post_id=r.id AND (?=0 OR b.attempts>=? OR b.retry_after>? OR b.lease_until>?))
                     ORDER BY json_extract(r.data,'$.publishedAt') DESC,r.id LIMIT ?
-                    """, ownerId, fromMs, untilMs, mapper.valueToTree(storedIds).toString(), ownerId, includeDueRetries ? 1 : 0, nowMs, nowMs, limit);
+                    """, ownerId, fromMs, untilMs, mapper.valueToTree(storedIds).toString(), ownerId, includeDueRetries ? 1 : 0, MAX_REPORT_POST_ATTEMPTS, nowMs, nowMs, limit);
             Map<String, Long> result = new LinkedHashMap<>();
             for (var row : rows) result.put(row.path("id").asText(), row.path("at").asLong() / 1000);
             return result;
@@ -1104,8 +1105,8 @@ public class AssistantStore {
         }
 
         public boolean hasDueReportPosts(String ownerId, long now) {
-            return !query("SELECT '{}' FROM report_post_backoff WHERE owner_id=? AND retry_after<=? AND lease_until<=? LIMIT 1",
-                    ownerId, now, now).isEmpty();
+            return !query("SELECT '{}' FROM report_post_backoff WHERE owner_id=? AND attempts<? AND retry_after<=? AND lease_until<=? LIMIT 1",
+                    ownerId, MAX_REPORT_POST_ATTEMPTS, now, now).isEmpty();
         }
 
         public Map<String, Long> claimReportPosts(String ownerId, Collection<String> storedIds, long from, long until,
@@ -1117,13 +1118,13 @@ public class AssistantStore {
                      WHERE h.kind='history_material' AND h.id=b.post_id AND json_extract(r.data,'$.authorId')=b.owner_id)
                     """;
             update("""
-                    DELETE FROM report_post_backoff AS b WHERE owner_id=? AND retry_after<=? AND lease_until<=? AND
+                    DELETE FROM report_post_backoff AS b WHERE owner_id=? AND attempts<? AND retry_after<=? AND lease_until<=? AND
                     (post_id IN (SELECT value FROM json_each(?)) OR coalesce(%s,0) NOT BETWEEN ? AND ?)
-                    """.formatted(archiveTime), ownerId, now, now, mapper.valueToTree(storedIds).toString(), from, Long.MAX_VALUE);
+                    """.formatted(archiveTime), ownerId, MAX_REPORT_POST_ATTEMPTS, now, now, mapper.valueToTree(storedIds).toString(), from, Long.MAX_VALUE);
             var rows = query("""
                     SELECT json_object('id',b.post_id,'at',%s) FROM report_post_backoff b WHERE owner_id=?
-                    AND retry_after<=? AND lease_until<=? AND %s BETWEEN ? AND ? ORDER BY retry_after,post_id LIMIT ?
-                    """.formatted(archiveTime, archiveTime), ownerId, now, now, from, until, limit);
+                    AND b.attempts<? AND retry_after<=? AND lease_until<=? AND %s BETWEEN ? AND ? ORDER BY retry_after,post_id LIMIT ?
+                    """.formatted(archiveTime, archiveTime), ownerId, MAX_REPORT_POST_ATTEMPTS, now, now, from, until, limit);
             var posts = new LinkedHashMap<String, Long>();
             for (var row : rows) {
                 String id = row.path("id").asText();

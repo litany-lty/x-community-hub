@@ -104,8 +104,9 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
 
         Duration timeout = binding.timeout() != null ? binding.timeout() : Duration.ofSeconds(120);
         ModelSpec modelSpec = parseModelSpec(binding.modelId());
-        snapshot.put("resolvedModel", effectiveCodexModelId(modelSpec))
-                .put("reasoningEffort", modelSpec.reasoningEffort());
+        ModelSpec codexSpec = resolveCodexSpec(modelSpec);
+        snapshot.put("resolvedModel", codexSpec.modelId())
+                .put("reasoningEffort", codexSpec.reasoningEffort());
         long deadlineMs = System.currentTimeMillis() + timeout.toMillis();
 
         for (int attempt = 0; attempt <= 2; attempt++) {
@@ -119,11 +120,11 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
                 }
                 Duration attemptTimeout = Duration.ofMillis(Math.max(2_000L, deadlineMs - System.currentTimeMillis()));
                 if (request.webSearch()) {
-                    return executeWebSearch(activeBackend, modelSpec, request, attemptTimeout, requestId, snapshot);
+                    return executeWebSearch(activeBackend, codexSpec, request, attemptTimeout, requestId, snapshot);
                 }
                 String rawText = "PI_AGENT_OAUTH".equals(activeBackend)
                         ? runPiCompletion(modelSpec, request, attemptTimeout, requestId)
-                        : runCodexCompletion(modelSpec, request, attemptTimeout, requestId);
+                        : runCodexCompletion(codexSpec, request, attemptTimeout, requestId);
                 String finalText = request.structuredJson() ? extractJsonObjectString(rawText) : rawText.strip();
                 return new ModelResult(finalText, List.of(), new Usage(null, null), requestId, snapshot, Map.of());
             } catch (InterruptedException ie) {
@@ -150,6 +151,7 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
         if (codexBin.isBlank()) {
             throw new ModelCallException("联网检索需要安装官方 codex CLI 以启用 Responses web_search", false, false, requestId);
         }
+        ModelSpec resolvedSpec = resolveCodexSpec(modelSpec);
         Path workDir = null;
         try {
             workDir = Files.createTempDirectory("xops-chatgpt-search-");
@@ -163,8 +165,8 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
                     "--color", "never",
                     "--json",
                     "-s", "read-only",
-                    "-c", "model_reasoning_effort=\"" + modelSpec.reasoningEffort() + "\"",
-                    "-m", effectiveCodexModelId(modelSpec),
+                    "-c", "model_reasoning_effort=\"" + resolvedSpec.reasoningEffort() + "\"",
+                    "-m", resolvedSpec.modelId(),
                     "-C", workDir.toString(),
                     "-o", outFile.toString(),
                     "-"
@@ -183,7 +185,7 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
                     : "";
             if (lastMessage.isBlank() && res.exitCode() != 0) {
                 String err = !res.stderr().isBlank() ? res.stderr() : res.stdout();
-                throw new ModelCallException("ChatGPT OAuth 联网搜索失败：" + truncate(err, 220), true, false, requestId);
+                throw new ModelCallException("ChatGPT OAuth 联网搜索失败：" + summarizeCliError(err, 220), true, false, requestId);
             }
 
             Map<String, SearchResult> discovered = new LinkedHashMap<>();
@@ -313,6 +315,7 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
         if (codexBin.isBlank()) {
             throw new ModelCallException("未检测到官方 codex CLI", false, false, requestId);
         }
+        ModelSpec resolvedSpec = resolveCodexSpec(modelSpec);
         Path workDir = null;
         try {
             workDir = Files.createTempDirectory("xops-chatgpt-text-");
@@ -325,8 +328,8 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
                     "--ignore-rules",
                     "--color", "never",
                     "-s", "read-only",
-                    "-c", "model_reasoning_effort=\"" + modelSpec.reasoningEffort() + "\"",
-                    "-m", effectiveCodexModelId(modelSpec),
+                    "-c", "model_reasoning_effort=\"" + resolvedSpec.reasoningEffort() + "\"",
+                    "-m", resolvedSpec.modelId(),
                     "-C", workDir.toString(),
                     "-o", outFile.toString(),
                     "-"
@@ -346,7 +349,7 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
             }
             if (res.exitCode() != 0) {
                 String err = !res.stderr().isBlank() ? res.stderr() : res.stdout();
-                throw new ModelCallException("ChatGPT OAuth 调用异常：" + truncate(err, 220), true, false, requestId);
+                throw new ModelCallException("ChatGPT OAuth 调用异常：" + summarizeCliError(err, 220), true, false, requestId);
             }
             return res.stdout();
         } catch (ModelCallException mce) {
@@ -388,7 +391,7 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
             PiAgentViralJudge.CliResult res = oauthBridge.runCli(cmd, userText, timeout);
             if (res.exitCode() != 0) {
                 String err = !res.stderr().isBlank() ? res.stderr() : res.stdout();
-                throw new ModelCallException("PI Agent (ChatGPT OAuth) 调用异常：" + truncate(err, 220), true, false, requestId);
+                throw new ModelCallException("PI Agent (ChatGPT OAuth) 调用异常：" + summarizeCliError(err, 220), true, false, requestId);
             }
             return res.stdout();
         } catch (InterruptedException ie) {
@@ -438,6 +441,106 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
             return ASTRA_6_2_MODEL;
         }
         return spec.modelId();
+    }
+
+    private ModelSpec resolveCodexSpec(ModelSpec spec) {
+        ModelSpec resolved = oauthBridge != null ? oauthBridge.resolveSupportedCodexSpec(spec) : null;
+        if (resolved != null) return resolved;
+        String effort = (spec == null || spec.reasoningEffort() == null || spec.reasoningEffort().isBlank())
+                ? DEFAULT_REASONING_EFFORT : spec.reasoningEffort();
+        return new ModelSpec(effectiveCodexModelId(spec), effort);
+    }
+
+    public static ModelSpec resolveSupportedCodexSpec(ModelSpec spec, String codexHome, ObjectMapper mapper) {
+        String targetModel = effectiveCodexModelId(spec);
+        String currentEffort = (spec == null || spec.reasoningEffort() == null || spec.reasoningEffort().isBlank())
+                ? DEFAULT_REASONING_EFFORT
+                : spec.reasoningEffort().strip().toLowerCase(Locale.ROOT);
+        if (codexHome == null || codexHome.isBlank()) {
+            return new ModelSpec(targetModel, currentEffort);
+        }
+        try {
+            Path cacheFile = Path.of(codexHome.strip(), "models_cache.json");
+            if (!Files.isRegularFile(cacheFile) || !Files.isReadable(cacheFile)) {
+                return new ModelSpec(targetModel, currentEffort);
+            }
+            ObjectMapper jsonMapper = mapper != null ? mapper : JSON_EXTRACT_MAPPER;
+            JsonNode root = jsonMapper.readTree(Files.readString(cacheFile, StandardCharsets.UTF_8));
+            JsonNode modelsNode = root == null ? null : root.path("models");
+            if (modelsNode == null || !modelsNode.isArray() || modelsNode.isEmpty()) {
+                return new ModelSpec(targetModel, currentEffort);
+            }
+            List<JsonNode> eligible = new ArrayList<>();
+            for (JsonNode entry : modelsNode) {
+                if (entry == null || !entry.isObject()) continue;
+                String slug = entry.path("slug").asText("").strip();
+                if (slug.isEmpty() || "codex-auto-review".equalsIgnoreCase(slug)) continue;
+                eligible.add(entry);
+            }
+            if (eligible.isEmpty()) {
+                return new ModelSpec(targetModel, currentEffort);
+            }
+            JsonNode chosen = null;
+            for (JsonNode entry : eligible) {
+                if (targetModel.equalsIgnoreCase(entry.path("slug").asText("").strip())) {
+                    chosen = entry;
+                    break;
+                }
+            }
+            if (chosen == null) {
+                for (JsonNode entry : eligible) {
+                    if ("list".equalsIgnoreCase(entry.path("visibility").asText("").strip())) {
+                        chosen = entry;
+                        break;
+                    }
+                }
+            }
+            if (chosen == null) {
+                chosen = eligible.get(0);
+            }
+            String resolvedModel = chosen.path("slug").asText("").strip();
+            String resolvedEffort = resolveReasoningEffort(chosen, currentEffort);
+            return new ModelSpec(resolvedModel, resolvedEffort);
+        } catch (Exception ignored) {
+            return new ModelSpec(targetModel, currentEffort);
+        }
+    }
+
+    private static String resolveReasoningEffort(JsonNode modelNode, String currentEffort) {
+        JsonNode levelsNode = modelNode == null ? null : modelNode.path("supported_reasoning_levels");
+        if (levelsNode == null || !levelsNode.isArray() || levelsNode.isEmpty()) {
+            return currentEffort;
+        }
+        List<String> supported = new ArrayList<>();
+        for (JsonNode item : levelsNode) {
+            String raw = item == null ? ""
+                    : (item.isTextual() ? item.asText("") : (item.isObject() ? item.path("effort").asText("") : ""));
+            String norm = raw.strip().toLowerCase(Locale.ROOT);
+            if (!norm.isEmpty() && !supported.contains(norm)) {
+                supported.add(norm);
+            }
+        }
+        if (supported.isEmpty() || supported.contains(currentEffort)) {
+            return currentEffort;
+        }
+        List<String> order = List.of("none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max");
+        int targetRank = order.indexOf(currentEffort);
+        if (targetRank < 0) {
+            return supported.get(0);
+        }
+        String defaultEffort = modelNode.path("default_reasoning_level").asText("").strip().toLowerCase(Locale.ROOT);
+        String best = null;
+        int bestDist = Integer.MAX_VALUE;
+        for (String cand : supported) {
+            int candRank = order.indexOf(cand);
+            if (candRank < 0) continue;
+            int dist = Math.abs(candRank - targetRank);
+            if (dist < bestDist || (dist == bestDist && cand.equals(defaultEffort))) {
+                bestDist = dist;
+                best = cand;
+            }
+        }
+        return best != null ? best : supported.get(0);
     }
 
     static String resolveExplicitModel(String modelId) {
@@ -542,6 +645,46 @@ public final class ChatGptOAuthTextModelClient implements TextModelClient {
                 try { Files.deleteIfExists(p); } catch (IOException ignored) { }
             });
         } catch (IOException ignored) { }
+    }
+
+    public static String summarizeCliError(String raw, int max) {
+        if (raw == null || raw.isBlank() || max <= 0) return "";
+        List<String> kept = new ArrayList<>();
+        boolean inBanner = false;
+        for (String line : raw.split("\\R")) {
+            String trimmed = line.strip();
+            if (trimmed.isEmpty()) continue;
+            if (trimmed.toLowerCase(Locale.ROOT).contains("failed to walk skills root")) continue;
+            if (trimmed.startsWith("OpenAI Codex v")) {
+                inBanner = true;
+                continue;
+            }
+            if (inBanner) {
+                if (trimmed.matches("-{4,}")
+                        || trimmed.matches("(?i)^(workdir|model|provider|approval|sandbox|reasoning effort|reasoning summaries|session id)\\s*:.*")) {
+                    continue;
+                }
+                inBanner = false;
+            }
+            kept.add(trimmed);
+        }
+        String cleaned = String.join("\n", kept).strip();
+        if (cleaned.isEmpty()) {
+            cleaned = raw.strip();
+        }
+        if (cleaned.length() <= max) {
+            return cleaned;
+        }
+        if (max <= 20) {
+            return cleaned.substring(cleaned.length() - max);
+        }
+        String sep = " ... ";
+        int headLen = Math.min(48, Math.max(16, (max - sep.length()) / 4));
+        int tailLen = max - sep.length() - headLen;
+        String head = cleaned.substring(0, headLen).stripTrailing();
+        String tail = cleaned.substring(cleaned.length() - tailLen).stripLeading();
+        String combined = head + sep + tail;
+        return combined.length() <= max ? combined : combined.substring(combined.length() - max);
     }
 
     private static String truncate(String s, int max) {
