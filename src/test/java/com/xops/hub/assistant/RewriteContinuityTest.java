@@ -144,7 +144,7 @@ class RewriteContinuityTest {
             queue.deleteJob(OWNER, job.id());
             assertEquals("PUBLISHED", get("scheduled_delivery",job.id()).path("status").asText());
             assertEquals(409, assertThrows(XDataProviderException.class, () -> service.retry(MATERIAL, REWRITE)).getStatusCode());
-            clock.advance(Duration.ofMinutes(205));
+            clock.advance(Duration.ofMinutes(245));
             service.retry(MATERIAL, REWRITE);
             waitForRetry();
             verify(publisher).createTweet("local-only", FINAL, List.of(), null);

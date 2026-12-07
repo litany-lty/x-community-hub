@@ -48,8 +48,8 @@ public class AutoRepostService {
     public static final long SAME_AUTHOR_COOLDOWN_MS = 16L * 60L * 60_000L;
     public static final long OWNER_TWEET_BASE_INTERVAL_MS = 3L * 60L * 60_000L;
     public static final int OWNER_TWEET_BASE_HOURS = (int) (OWNER_TWEET_BASE_INTERVAL_MS / 3_600_000L);
-    public static final int OWNER_TWEET_MIN_JITTER_MINUTES = 1;
-    public static final int OWNER_TWEET_MAX_JITTER_MINUTES = 20;
+    public static final int OWNER_TWEET_MIN_JITTER_MINUTES = 20;
+    public static final int OWNER_TWEET_MAX_JITTER_MINUTES = 60;
     private static final long HOT_CONTEXT_WINDOW_MS = 48L * 60L * 60_000L;
     private static final java.util.regex.Pattern EMBEDDED_URL_PATTERN = java.util.regex.Pattern.compile(
             "(?i)(?:https?://|\\bwww\\.|\\b(?:t\\.co|x\\.com|twitter\\.com)/)\\S+");
@@ -738,13 +738,14 @@ public class AutoRepostService {
     ) { }
 
     static int resolveOwnerTweetJitterMinutes(long latestOwnerTweetAtMs) {
-        if (latestOwnerTweetAtMs <= 0L) return 5;
+        if (latestOwnerTweetAtMs <= 0L) return OWNER_TWEET_MIN_JITTER_MINUTES;
         long z = latestOwnerTweetAtMs ^ (latestOwnerTweetAtMs >>> 33);
         z *= 0xff51afd7ed558ccdL;
         z ^= (z >>> 33);
         z *= 0xc4ceb9fe1a85ec53L;
         z ^= (z >>> 33);
-        return OWNER_TWEET_MIN_JITTER_MINUTES + Math.floorMod(z, OWNER_TWEET_MAX_JITTER_MINUTES);
+        int span = OWNER_TWEET_MAX_JITTER_MINUTES - OWNER_TWEET_MIN_JITTER_MINUTES + 1;
+        return OWNER_TWEET_MIN_JITTER_MINUTES + Math.floorMod(z, span);
     }
 
     static long resolveOwnerTweetRequiredGapMs(long latestOwnerTweetAtMs) {
@@ -3038,7 +3039,7 @@ public class AutoRepostService {
 
     /**
      * Shared interval dispatcher for the configured Beijing publishing window:
-     * enforces the single global @elidlicom time lock (3h + 1~20m jitter or configured minutes),
+     * enforces the single global @elidlicom time lock (3h + 20~60m jitter or configured minutes),
      * coordinates both Auto Quote-Repost and High-Traffic Pure-Text Wash-Rewrite, and schedules
      * the exact next wakeup so multiple interval sends happen reliably across the active window.
      */
