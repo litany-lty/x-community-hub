@@ -1855,6 +1855,30 @@ public class AssistantStore {
                 """, owner)));
     }
 
+    public record PublishAuthSignal(boolean hasAuthFailure, boolean autoPublishEnabled) {
+    }
+
+    public PublishAuthSignal inspectPublishAuthSignal() {
+        if (!Files.isRegularFile(db)) return new PublishAuthSignal(false, false);
+        return tx(tx -> {
+            boolean authErr = !tx.recordsByStatus("auto_repost", "AUTH_REQUIRED").isEmpty()
+                    || !tx.recordsByStatus("auto_rewrite", "AUTH_REQUIRED").isEmpty();
+            boolean autoActive = false;
+            var cfg = AssistantWorkflow.settings(tx);
+            if (cfg.path("enabled").asBoolean(false) && cfg.path("collectionEnabled").asBoolean(false)) {
+                for (var src : tx.all("source")) {
+                    if ("ACTIVE".equals(src.path("status").asText())
+                            && (src.path("autoRepostEnabled").asBoolean(false)
+                                || src.path("autoRewriteEnabled").asBoolean(false))) {
+                        autoActive = true;
+                        break;
+                    }
+                }
+            }
+            return new PublishAuthSignal(authErr, autoActive);
+        });
+    }
+
     public boolean hasOwnerBinding() {
         return !boundOwnerId().isBlank();
     }

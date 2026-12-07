@@ -49,6 +49,7 @@ public class XOAuthService {
     private static final int MAX_PENDING_STATES = 2000;
     private static final Duration PKCE_STATE_TTL = Duration.ofMinutes(15);
     private static final long TOKEN_REFRESH_MARGIN_SECONDS = 90L;
+    private static final long TRANSIENT_PROBE_BACKOFF_MS = 5L * 60_000L;
 
     public enum AuthPurpose {
         LOGIN,
@@ -59,6 +60,16 @@ public class XOAuthService {
     }
 
     public record TokenCapability(boolean writeAuthorized, boolean mediaWriteAuthorized, boolean offlineRefreshable) {
+    }
+
+    public record PublishAuthHealth(
+            boolean writeAuthorized,
+            boolean mediaWriteAuthorized,
+            boolean offlineRefreshable,
+            boolean invalidated,
+            String invalidationReason,
+            long updatedAtEpochSec
+    ) {
     }
 
     public record CallbackResult(
@@ -91,6 +102,7 @@ public class XOAuthService {
     private final SecureRandom secureRandom = new SecureRandom();
     // Startup already excludes older automatic quotes. Only interactive grants during this process matter.
     private final Map<String, Long> writeGrantsSinceStartup = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> transientRefreshBackoffUntilMs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, PkceChallengeState> pendingStates = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, PendingAuthMeta> pendingAuthMeta = new ConcurrentHashMap<>();
 
@@ -265,6 +277,71 @@ public class XOAuthService {
         }
     }
 
+    public PublishAuthHealth getPublishAuthHealth(String accountId) {
+        if (accountId == null || accountId.isBlank()) {
+            return new PublishAuthHealth(false, false, false, false, "", 0L);
+        }
+        TokenCapability cap = getTokenCapability(accountId);
+        if (cap.writeAuthorized()) {
+            return new PublishAuthHealth(true, cap.mediaWriteAuthorized(), cap.offlineRefreshable(), false, "", 0L);
+        }
+        XOAuthTokenStore.PublishAuthState state = tokenStore.loadPublishAuthState(accountId);
+        boolean invalidated = state != null && state.invalidated();
+        String reason = invalidated && state.reason() != null ? state.reason() : "";
+        long updatedAt = state != null ? state.updatedAtEpochSec() : 0L;
+        return new PublishAuthHealth(false, false, false, invalidated, reason, updatedAt);
+    }
+
+    /**
+     * Proactively verifies write-token liveness when the cached 2h access_token has expired:
+     * rotates the single-use refresh_token if valid, or clears stale write capability and records
+     * invalidation immediately when X rejects the refresh_token (HTTP 400/401).
+     */
+    public PublishAuthHealth verifyWriteTokenLiveness(String accountId) {
+        if (accountId == null || accountId.isBlank()) {
+            return new PublishAuthHealth(false, false, false, false, "", 0L);
+        }
+        String trimmed = accountId.trim();
+        long nowMs = System.currentTimeMillis();
+        Long backoffUntil = transientRefreshBackoffUntilMs.get(trimmed);
+        synchronized (lockForAccount(trimmed)) {
+            StoredOAuthToken token = tokenStore.load(trimmed);
+            if (token == null || !token.hasWriteScope()) {
+                return getPublishAuthHealth(trimmed);
+            }
+            long nowSec = Instant.now().getEpochSecond();
+            boolean accessTokenUnexpired = token.accessToken() != null
+                    && !token.accessToken().isBlank()
+                    && nowSec + TOKEN_REFRESH_MARGIN_SECONDS < token.expiresAtEpochSec();
+            if (accessTokenUnexpired) {
+                return getPublishAuthHealth(trimmed);
+            }
+            if (!token.hasRefreshToken()) {
+                String msg = "X 发推访问令牌已过期且未获得离线刷新权限（offline.access），请前往「定时发布」页完成二次授权";
+                tokenStore.delete(trimmed);
+                tokenStore.markPublishAuthInvalidated(trimmed, msg, nowSec);
+                return getPublishAuthHealth(trimmed);
+            }
+            if (!properties.hasOAuthClient() || (backoffUntil != null && nowMs < backoffUntil)) {
+                return getPublishAuthHealth(trimmed);
+            }
+            try {
+                getValidWriteAccessToken(trimmed, false);
+                transientRefreshBackoffUntilMs.remove(trimmed);
+            } catch (XDataProviderException ex) {
+                int code = ex.getStatusCode();
+                if (code == 401 || code == 403) {
+                    log.warn("Detected invalidated X publish token for account {}: {}", trimmed, ex.getMessage());
+                } else {
+                    transientRefreshBackoffUntilMs.put(trimmed, System.currentTimeMillis() + TRANSIENT_PROBE_BACKOFF_MS);
+                }
+            } catch (RuntimeException ex) {
+                transientRefreshBackoffUntilMs.put(trimmed, System.currentTimeMillis() + TRANSIENT_PROBE_BACKOFF_MS);
+            }
+            return getPublishAuthHealth(trimmed);
+        }
+    }
+
     public long lastInteractiveWriteGrantAt(String accountId) {
         return writeGrantsSinceStartup.getOrDefault(accountId, 0L);
     }
@@ -290,7 +367,10 @@ public class XOAuthService {
                 return token.accessToken();
             }
             if (!token.hasRefreshToken()) {
-                throw new XDataProviderException(401, "X 发推访问令牌已过期且未获得离线刷新权限（offline.access），请前往「定时发布」页完成二次授权");
+                String msg = "X 发推访问令牌已过期且未获得离线刷新权限（offline.access），请前往「定时发布」页完成二次授权";
+                tokenStore.delete(accountId);
+                tokenStore.markPublishAuthInvalidated(accountId, msg, nowSec);
+                throw new XDataProviderException(401, msg);
             }
             if (!properties.hasOAuthClient()) {
                 throw new XDataProviderException(400, "服务端尚未配置 xops.oauth-client-id，无法刷新令牌");
@@ -300,19 +380,25 @@ public class XOAuthService {
             String nextRefresh = refreshed.refreshToken().isBlank() ? token.refreshToken() : refreshed.refreshToken();
             String nextScope = refreshed.scope().isBlank() ? token.scope() : refreshed.scope();
             long expiresIn = refreshed.expiresInSec() > 0 ? refreshed.expiresInSec() : 7200L;
+            long updatedSec = Instant.now().getEpochSecond();
             StoredOAuthToken updated = new StoredOAuthToken(
                     token.accountId(),
                     token.username(),
                     refreshed.accessToken(),
                     nextRefresh,
-                    Instant.now().getEpochSecond() + expiresIn,
+                    updatedSec + expiresIn,
                     nextScope,
-                    Instant.now().getEpochSecond()
+                    updatedSec
             );
             tokenStore.save(updated);
             if (!updated.hasWriteScope() || (requireMediaWrite && !updated.hasMediaWriteScope())) {
+                if (!updated.hasWriteScope()) {
+                    tokenStore.markPublishAuthInvalidated(accountId, "X 授权范围已变更，请重新完成定时发布二次授权", updatedSec);
+                }
                 throw new XDataProviderException(403, "X 授权范围已变更，请重新完成定时发布二次授权");
             }
+            tokenStore.recordPublishAuthValid(accountId, updatedSec);
+            transientRefreshBackoffUntilMs.remove(accountId.trim());
             return updated.accessToken();
         }
     }
@@ -331,12 +417,16 @@ public class XOAuthService {
                 return null;
             }
             if (!token.hasRefreshToken()) {
+                String msg = "X 发推访问令牌已过期且未获得离线刷新权限（offline.access），请前往「定时发布」页完成二次授权";
                 tokenStore.delete(accountId);
-                return "X 发推访问令牌已过期且未获得离线刷新权限（offline.access），请前往「定时发布」页完成二次授权";
+                tokenStore.markPublishAuthInvalidated(accountId, msg, Instant.now().getEpochSecond());
+                return msg;
             }
             if (!properties.hasOAuthClient()) {
+                String msg = "X 发推授权已过期或失效，请前往「定时发布」页完成二次授权：HTTP 401";
                 tokenStore.delete(accountId);
-                return "X 发推授权已过期或失效，请前往「定时发布」页完成二次授权：HTTP 401";
+                tokenStore.markPublishAuthInvalidated(accountId, msg, Instant.now().getEpochSecond());
+                return msg;
             }
             try {
                 TokenGrant refreshed = exchangeRefreshToken(accountId, token.refreshToken());
@@ -344,7 +434,7 @@ public class XOAuthService {
                 String nextScope = refreshed.scope().isBlank() ? token.scope() : refreshed.scope();
                 long expiresIn = refreshed.expiresInSec() > 0 ? refreshed.expiresInSec() : 7200L;
                 long nowSec = Instant.now().getEpochSecond();
-                tokenStore.save(new StoredOAuthToken(
+                StoredOAuthToken updated = new StoredOAuthToken(
                         token.accountId(),
                         token.username(),
                         refreshed.accessToken(),
@@ -352,7 +442,14 @@ public class XOAuthService {
                         nowSec + expiresIn,
                         nextScope,
                         nowSec
-                ));
+                );
+                tokenStore.save(updated);
+                if (updated.hasWriteScope()) {
+                    tokenStore.recordPublishAuthValid(accountId, nowSec);
+                    transientRefreshBackoffUntilMs.remove(accountId.trim());
+                } else {
+                    tokenStore.markPublishAuthInvalidated(accountId, "X 授权范围已变更，请重新完成定时发布二次授权", nowSec);
+                }
                 return null;
             } catch (XDataProviderException ex) {
                 return ex.getMessage();
@@ -363,7 +460,7 @@ public class XOAuthService {
         }
     }
 
-    static boolean isRejectedGrantMessage(String message) {
+    public static boolean isRejectedGrantMessage(String message) {
         return message != null && message.startsWith(REJECTED_GRANT_MESSAGE);
     }
 
@@ -374,9 +471,11 @@ public class XOAuthService {
         long failureEpochSec = authFailureEpochMs / 1000L;
         synchronized (lockForAccount(accountId)) {
             StoredOAuthToken token = tokenStore.load(accountId);
+            long nowSec = Instant.now().getEpochSecond();
             if (token != null && token.updatedAtEpochSec() < failureEpochSec
-                    && token.expiresAtEpochSec() <= Instant.now().getEpochSecond()) {
+                    && token.expiresAtEpochSec() <= nowSec) {
                 tokenStore.delete(accountId);
+                tokenStore.markPublishAuthInvalidated(accountId, REJECTED_GRANT_MESSAGE + "访问令牌已过期", nowSec);
             }
         }
     }
@@ -394,6 +493,7 @@ public class XOAuthService {
                 : (purpose == AuthPurpose.PUBLISH ? PUBLISH_OAUTH_SCOPE : LOGIN_OAUTH_SCOPE);
         boolean grantHasWrite = hasScopeToken(effectiveScope, "tweet.write");
 
+        boolean verifyExpiredWriteTokenAfterLogin = false;
         synchronized (lockForAccount(user.id())) {
             StoredOAuthToken existing = tokenStore.load(user.id());
             if (grantHasWrite) {
@@ -411,23 +511,32 @@ public class XOAuthService {
                         effectiveScope,
                         nowSec
                 ));
+                tokenStore.recordPublishAuthValid(user.id(), nowSec);
+                transientRefreshBackoffUntilMs.remove(user.id().trim());
                 if (purpose == AuthPurpose.PUBLISH) {
                     writeGrantsSinceStartup.put(user.id(), System.currentTimeMillis());
                 }
                 return;
             }
-            // 默认只读登录不得覆盖或降级已有的写权限与离线刷新令牌
-            if (existing != null && existing.hasWriteScope() && !user.username().equals(existing.username())) {
-                tokenStore.save(new StoredOAuthToken(
-                        existing.accountId(),
-                        user.username(),
-                        existing.accessToken(),
-                        existing.refreshToken(),
-                        existing.expiresAtEpochSec(),
-                        existing.scope(),
-                        existing.updatedAtEpochSec()
-                ));
+            // 默认只读登录不得覆盖或降级已有的写权限与离线刷新令牌；若旧访问令牌已过期则立即校验刷新令牌是否仍有效
+            if (existing != null && existing.hasWriteScope()) {
+                if (!user.username().equals(existing.username())) {
+                    tokenStore.save(new StoredOAuthToken(
+                            existing.accountId(),
+                            user.username(),
+                            existing.accessToken(),
+                            existing.refreshToken(),
+                            existing.expiresAtEpochSec(),
+                            existing.scope(),
+                            existing.updatedAtEpochSec()
+                    ));
+                }
+                long nowSec = Instant.now().getEpochSecond();
+                verifyExpiredWriteTokenAfterLogin = nowSec + TOKEN_REFRESH_MARGIN_SECONDS >= existing.expiresAtEpochSec();
             }
+        }
+        if (verifyExpiredWriteTokenAfterLogin) {
+            verifyWriteTokenLiveness(user.id());
         }
     }
 
@@ -479,8 +588,10 @@ public class XOAuthService {
             if ("invalid_client".equalsIgnoreCase(errCode)) {
                 throw new XDataProviderException(503, "X OAuth 客户端凭据被拒绝，请检查服务端配置");
             }
+            String fullMsg = REJECTED_GRANT_MESSAGE + errDesc;
             tokenStore.delete(accountId);
-            throw new XDataProviderException(401, REJECTED_GRANT_MESSAGE + errDesc);
+            tokenStore.markPublishAuthInvalidated(accountId, fullMsg, Instant.now().getEpochSecond());
+            throw new XDataProviderException(401, fullMsg);
         }
         if (resp.statusCode() >= 400 || json.path("access_token").asText("").isBlank()) {
             String errDesc = json.path("error_description").asText(json.path("error").asText("HTTP " + resp.statusCode()));

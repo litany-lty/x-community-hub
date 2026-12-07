@@ -352,6 +352,40 @@ class ScheduledTweetServiceTest {
         assertEquals(401, refreshEx.getStatusCode());
         assertFalse(oauthService.getTokenCapability("1001").writeAuthorized(),
                 "400 invalid_request on refresh_token must clear stale write capability so UI shows reauth entry");
+        XOAuthService.PublishAuthHealth invalidatedHealth = oauthService.getPublishAuthHealth("1001");
+        assertTrue(invalidatedHealth.invalidated(), "rejected refresh_token must persist invalidated state for reauth prompt");
+        assertTrue(invalidatedHealth.invalidationReason().contains("Value passed for the token was invalid."));
+
+        // 1b) Proactive liveness check detects expired access_token + dead refresh_token before overnight tweet failure
+        tokenStore.save(new StoredOAuthToken(
+                "1001",
+                "alice",
+                "tok-expired-2",
+                "rt-revoked-by-relogin",
+                nowSec - 120L,
+                XOAuthService.PUBLISH_OAUTH_SCOPE,
+                nowSec - 7200L
+        ));
+        tokenStore.recordPublishAuthValid("1001", nowSec - 7200L);
+        XOAuthService.PublishAuthHealth probedHealth = oauthService.verifyWriteTokenLiveness("1001");
+        assertFalse(probedHealth.writeAuthorized());
+        assertTrue(probedHealth.invalidated());
+
+        var oauthMvc = MockMvcBuilders.standaloneSetup(new XOAuthController(properties, oauthService))
+                .setControllerAdvice(new ApiExceptionHandler())
+                .build();
+        var authStatusSession = new MockHttpSession();
+        authStatusSession.setAttribute(XOAuthController.SESSION_AUTH_USER,
+                new AuthenticatedXUser("1001", "alice", "Alice", "", false, Instant.now()));
+        var statusAfterInvalidation = oauthMvc.perform(get("/api/auth/x/status").session(authStatusSession))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode invalidStatusJson = objectMapper.readTree(
+                statusAfterInvalidation.getResponse().getContentAsString(StandardCharsets.UTF_8));
+        assertFalse(invalidStatusJson.path("writeAuthorized").asBoolean());
+        assertTrue(invalidStatusJson.path("publishAuthExpired").asBoolean());
+        assertTrue(invalidStatusJson.path("publishAuthRequired").asBoolean());
+        assertFalse(invalidStatusJson.path("publishAuthNotice").asText("").isBlank());
 
         // 2) access_token 本地尚未到期但被 X 侧吊销（/2/tweets 返回 401）且刷新失败时，调度器应同步清除失效令牌
         long freshSec = Instant.now().getEpochSecond();

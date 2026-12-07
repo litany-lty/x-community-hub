@@ -121,9 +121,68 @@ public class XOAuthController {
     }
 
     private com.xops.hub.assistant.AssistantStore assistantStore;
+    private com.xops.hub.service.ScheduledTweetService scheduledTweetService;
 
-    @Autowired
-    void bindAssistantStore(com.xops.hub.assistant.AssistantStore store) { this.assistantStore=store; }
+    @Autowired(required = false)
+    void bindAssistantStore(com.xops.hub.assistant.AssistantStore store) { this.assistantStore = store; }
+
+    @Autowired(required = false)
+    void bindScheduledTweetService(com.xops.hub.service.ScheduledTweetService service) { this.scheduledTweetService = service; }
+
+    private record PublishAuthPrompt(boolean expired, boolean required, String notice) {
+        static final PublishAuthPrompt NONE = new PublishAuthPrompt(false, false, "");
+    }
+
+    private PublishAuthPrompt resolvePublishAuthPrompt(
+            AuthenticatedXUser user,
+            boolean ownerAllPermissions,
+            boolean writeAuthorized
+    ) {
+        if (user == null || user.id() == null || user.id().isBlank() || writeAuthorized) {
+            return PublishAuthPrompt.NONE;
+        }
+        boolean tokenInvalidated = false;
+        if (oauthService != null) {
+            XOAuthService.PublishAuthHealth health = oauthService.getPublishAuthHealth(user.id());
+            tokenInvalidated = health.invalidated();
+        }
+        boolean assistantAuthFailed = false;
+        boolean assistantAutoPublishEnabled = false;
+        if (ownerAllPermissions && assistantStore != null) {
+            try {
+                var sig = assistantStore.inspectPublishAuthSignal();
+                assistantAuthFailed = sig.hasAuthFailure();
+                assistantAutoPublishEnabled = sig.autoPublishEnabled();
+            } catch (RuntimeException ignored) {
+            }
+        }
+        boolean scheduleAuthFailed = false;
+        boolean schedulePending = false;
+        if (scheduledTweetService != null) {
+            try {
+                var hint = scheduledTweetService.inspectScheduleAuthHint(user.id(), user.username());
+                schedulePending = hint.hasPendingJobs();
+                scheduleAuthFailed = hint.hasAuthFailure();
+            } catch (RuntimeException ignored) {
+            }
+        }
+        boolean expired = tokenInvalidated || assistantAuthFailed || scheduleAuthFailed;
+        boolean required = expired || assistantAutoPublishEnabled || schedulePending;
+        if (!required) {
+            return PublishAuthPrompt.NONE;
+        }
+        String notice;
+        if (expired) {
+            notice = assistantAutoPublishEnabled || assistantAuthFailed
+                    ? "X 发推授权已失效，自动引用转发与定时发布已暂停，请重新授权"
+                    : "X 发推授权已失效，请重新完成二次授权";
+        } else {
+            notice = assistantAutoPublishEnabled
+                    ? "自动引用转发已开启，请完成 X 发推二次授权"
+                    : "存在待发定时推文，请完成 X 发推二次授权";
+        }
+        return new PublishAuthPrompt(expired, true, notice);
+    }
 
     @GetMapping("/status")
     public AuthStatusResponse getStatus(HttpServletRequest request, HttpServletResponse response) {
@@ -156,6 +215,7 @@ public class XOAuthController {
                 writeSessionCookie(request, response, session.getId(), SESSION_MAX_AGE_SECONDS);
             }
         }
+        PublishAuthPrompt prompt = resolvePublishAuthPrompt(user, ownerAllPermissions, writeAuthorized);
         return new AuthStatusResponse(
                 properties.hasOAuthClient(),
                 oauthService != null ? oauthService.resolveCallbackUrl(baseOrigin) : resolveFallbackCallbackUrl(baseOrigin),
@@ -164,7 +224,10 @@ public class XOAuthController {
                 writeAuthorized,
                 mediaWriteAuthorized,
                 offlineRefreshable,
-                ownerAllPermissions
+                ownerAllPermissions,
+                prompt.expired(),
+                prompt.required(),
+                prompt.notice()
         );
     }
 

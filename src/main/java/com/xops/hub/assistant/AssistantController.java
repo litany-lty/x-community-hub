@@ -37,6 +37,8 @@ public final class AssistantController {
     @Autowired(required = false)
     private AutoRepostService autoRepostService;
     @Autowired(required = false)
+    private com.xops.hub.service.XOAuthService oauthService;
+    @Autowired(required = false)
     private AssistantIntelligence intelligence;
 
     void setIntelligence(AssistantIntelligence intelligence) {
@@ -99,6 +101,8 @@ public final class AssistantController {
                                 HttpServletRequest request) {
         var owner=(AuthenticatedXUser)request.getAttribute("assistantOwner");
         if (autoRepostService != null) autoRepostService.reconcileAcceptedReceipts();
+        com.xops.hub.service.XOAuthService.PublishAuthHealth livePublishHealth =
+                oauthService != null ? oauthService.verifyWriteTokenLiveness(owner.id()) : null;
         purgeExpired();
         publishing.reconcile(owner.id());
         ObjectNode piAuthStatus = piJudge != null ? piJudge.checkAuth(false) : null;
@@ -251,6 +255,44 @@ public final class AssistantController {
         out.set("history",sources.history());
         out.set("storage",store.storage());
         if (piAuthStatus != null) out.set("piAgent", piAuthStatus);
+        if (livePublishHealth != null) {
+            boolean hasAuthRequiredItem = false;
+            for (JsonNode item : out.path("autoReposts")) {
+                if ("AUTH_REQUIRED".equals(item.path("status").asText())) {
+                    hasAuthRequiredItem = true;
+                    break;
+                }
+            }
+            boolean hasActiveAutoSource = false;
+            for (JsonNode src : out.path("sources")) {
+                if ("ACTIVE".equals(src.path("status").asText())
+                        && (src.path("autoRepostEnabled").asBoolean(false)
+                            || src.path("autoRewriteEnabled").asBoolean(false))) {
+                    hasActiveAutoSource = true;
+                    break;
+                }
+            }
+            boolean writeOk = livePublishHealth.writeAuthorized();
+            boolean expired = !writeOk && (livePublishHealth.invalidated() || hasAuthRequiredItem);
+            boolean required = !writeOk && (expired || (out.path("settings").path("enabled").asBoolean(false)
+                    && out.path("settings").path("collectionEnabled").asBoolean(false)
+                    && hasActiveAutoSource));
+            String msg = "";
+            if (expired) {
+                msg = !livePublishHealth.invalidationReason().isBlank()
+                        ? livePublishHealth.invalidationReason()
+                        : "X 发推授权已失效，自动引用转发已暂停，请重新完成二次授权";
+            } else if (required) {
+                msg = "自动引用转发已开启，需完成 X 发推二次授权后才可自动发推";
+            }
+            out.putObject("publishAuth")
+                    .put("writeAuthorized", writeOk)
+                    .put("mediaWriteAuthorized", livePublishHealth.mediaWriteAuthorized())
+                    .put("offlineRefreshable", livePublishHealth.offlineRefreshable())
+                    .put("expired", expired)
+                    .put("required", required)
+                    .put("message", msg);
+        }
         if (budgetGuard != null) out.set("upstreamBudget", mapper.valueToTree(budgetGuard.snapshotMetrics()));
         return out;
     }

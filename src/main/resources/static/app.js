@@ -122,6 +122,7 @@
         assistantDraftConflict: null,
         assistantTaskTimerId: null,
         assistantRequestGeneration: 0,
+        publishAuthExpiredNotifiedForUser: "",
         backgroundRefreshTimerId: null,
         // 模块 5：战报卡隐私指标切换与 CORS 安全头像缓存
         shareHideFollowRate: false,
@@ -1559,6 +1560,7 @@
             syncPaidUiVisibility();
             syncPeriodButtons();
             syncScheduleAuthBanner();
+            updateScheduleBadgesAndBanner();
         } else {
             logoutBtn.hidden = true;
             $("navUnfollowBadge").hidden = true;
@@ -4204,7 +4206,7 @@
         const globalActive = gNode.active !== undefined
             ? Boolean(gNode.active)
             : Boolean(sourceInfo?.ownerInTweetCooldown);
-        const globalBaseHours = Math.max(1, Number(gNode.baseHours || 2));
+        const globalBaseHours = Math.max(1, Number(gNode.baseHours || 3));
         const globalJitter = Number(gNode.jitterMinutes || sourceInfo?.ownerTweetJitterMinutes || 5);
         const globalRemMin = globalActive
             ? Math.max(1, Number(gNode.remainingMinutes || sourceInfo?.ownerCooldownRemainingMinutes || 1))
@@ -4242,7 +4244,7 @@
             return;
         }
         const globalText = cd.globalActive ? `全局 CD · 余 ${cd.globalRemMin}m` : "全局 CD · 就绪";
-        const globalTitle = `距上一条推文需间隔 ${cd.globalBaseHours || 2}h+${cd.globalJitter}m`;
+        const globalTitle = `距上一条推文需间隔 ${cd.globalBaseHours || 3}h+${cd.globalJitter}m`;
         const globalPill = `<span class="assistant-state ${cd.globalActive ? "running" : "ok"}" title="${escapeHtml(globalTitle)}">${escapeHtml(globalText)}</span>`;
         const authorText = cd.authorActive ? `账号 CD · 余 ${cd.authorRemHrs}h` : "账号 CD · 就绪";
         const authorPill = `<span class="assistant-state ${cd.authorActive ? "running" : "ok"}" title="${escapeHtml("同一作者 16h 内只转 1 条")}">${escapeHtml(authorText)}</span>`;
@@ -6307,6 +6309,55 @@
                     </div>`;
                 }).join("") : `<div class="assistant-empty compact">尚未添加监听作者。</div>`;
         }
+        const publishAuth = dashboard.publishAuth;
+        if (publishAuth && typeof publishAuth === "object" && state.authStatus) {
+            state.authStatus.writeAuthorized = Boolean(publishAuth.writeAuthorized);
+            state.authStatus.mediaWriteAuthorized = Boolean(publishAuth.mediaWriteAuthorized);
+            if (typeof publishAuth.offlineRefreshable === "boolean") {
+                state.authStatus.offlineRefreshable = publishAuth.offlineRefreshable;
+            }
+            state.authStatus.publishAuthExpired = Boolean(publishAuth.expired);
+            state.authStatus.publishAuthRequired = Boolean(publishAuth.required);
+            if (typeof publishAuth.message === "string") {
+                state.authStatus.publishAuthNotice = publishAuth.message;
+            }
+            syncScheduleAuthBanner();
+            updateScheduleBadgesAndBanner();
+        }
+        const hasAuthRequiredFeedItem = (dashboard.autoReposts || []).some(
+            (row) => String(row?.status || "").toUpperCase() === "AUTH_REQUIRED"
+        );
+        const hasEnabledAutoSource = (dashboard.sources || []).some(
+            (src) => src?.status === "ACTIVE" && (src?.autoRepostEnabled || src?.autoRewriteEnabled)
+        );
+        const assistantWriteOk = publishAuth
+            ? Boolean(publishAuth.writeAuthorized)
+            : Boolean(state.authStatus?.writeAuthorized);
+        const assistantAuthExpired = !assistantWriteOk && Boolean(
+            publishAuth?.expired || state.authStatus?.publishAuthExpired || hasAuthRequiredFeedItem
+        );
+        const assistantAuthNeeded = !assistantWriteOk && Boolean(
+            assistantAuthExpired || publishAuth?.required || state.authStatus?.publishAuthRequired || hasEnabledAutoSource
+        );
+        const assistantAuthMsg = (publishAuth?.message || state.authStatus?.publishAuthNotice || "").trim()
+            || (assistantAuthExpired
+                ? "X 发推授权已失效，自动引用转发已暂停，请重新完成二次授权"
+                : "自动引用转发已开启，需完成 X 发推二次授权后才可自动发推");
+        ["assistantPublishAuthBar", "assistantOverviewPublishAuthBar"].forEach((barId) => {
+            const barEl = $(barId);
+            if (!barEl) return;
+            if (assistantAuthNeeded) {
+                barEl.hidden = false;
+                barEl.innerHTML = `<div class="assistant-pi-bar-copy">
+                        <span><span class="assistant-state error">${assistantAuthExpired ? "发推授权已失效" : "需发推授权"}</span></span>
+                        <small>${esc(assistantAuthMsg)}</small>
+                    </div>
+                    <button type="button" class="x-blue-pill sm" data-trigger-publish-auth="true">${assistantAuthExpired ? "重新授权" : "去授权"}</button>`;
+            } else {
+                barEl.hidden = true;
+                barEl.innerHTML = "";
+            }
+        });
         const piBarEl = $("assistantPiAgentBar");
         if (piBarEl) {
             const piInfo = dashboard.piAgent;
@@ -9762,10 +9813,11 @@
         const mediaAuth = Boolean(state.authStatus?.mediaWriteAuthorized);
         const writeOk = anyHasFiles ? (writeAuth && mediaAuth) : writeAuth;
         const offlineOk = state.authStatus?.offlineRefreshable !== false;
-        const hasAuthExpiredJob = (state.scheduleJobs || []).some((j) =>
-            (j.status === "FAILED" || j.status === "OVERDUE_CONFIRM_REQUIRED")
-            && /二次授权|授权已过期|授权已失效|访问令牌已过期|授权范围已变更|HTTP 401|Unauthorized/i.test(j.lastError || "")
-        );
+        const hasAuthExpiredJob = Boolean(state.authStatus?.publishAuthExpired)
+            || (state.scheduleJobs || []).some((j) =>
+                (j.status === "FAILED" || j.status === "OVERDUE_CONFIRM_REQUIRED")
+                && /二次授权|授权已过期|授权已失效|访问令牌已过期|授权范围已变更|HTTP 401|Unauthorized/i.test(j.lastError || "")
+            );
         const cardVisible = loggedIn && !locked && (!writeOk || !offlineOk || Boolean(state.schedulePublishAuthError));
         const card = document.getElementById("scheduleWriteAuthCard");
         if (card) {
@@ -10343,6 +10395,9 @@
         const overdue = Number(state.scheduleOverdueCount || 0);
         const pending = Number(state.schedulePendingCount || 0);
         const badgeCount = overdue > 0 ? overdue : pending;
+        const writeOk = Boolean(state.authStatus?.writeAuthorized);
+        const authExpired = !writeOk && Boolean(state.authStatus?.publishAuthExpired);
+        const authRequired = !writeOk && Boolean(authExpired || state.authStatus?.publishAuthRequired);
 
         const navBadge = $("navScheduleBadge");
         const mobBadge = $("mobileScheduleBadge");
@@ -10351,8 +10406,13 @@
             if (badgeCount > 0) {
                 b.textContent = badgeCount > 99 ? "99+" : String(badgeCount);
                 b.hidden = false;
-                b.style.background = overdue > 0 ? "var(--x-amber)" : "var(--x-blue)";
-                b.style.color = overdue > 0 ? "#0f1419" : "#ffffff";
+                b.style.background = (overdue > 0 || authRequired) ? "var(--x-amber)" : "var(--x-blue)";
+                b.style.color = (overdue > 0 || authRequired) ? "#0f1419" : "#ffffff";
+            } else if (authRequired) {
+                b.textContent = "!";
+                b.hidden = false;
+                b.style.background = "var(--x-amber)";
+                b.style.color = "#0f1419";
             } else {
                 b.hidden = true;
             }
@@ -10360,12 +10420,35 @@
 
         const banner = $("overdueGlobalBanner");
         const bannerText = $("overdueGlobalText");
+        const bannerBtn = $("goOverdueScheduleBtn");
         if (banner && bannerText) {
-            if (isLoggedIn() && overdue > 0) {
+            if (isLoggedIn() && authRequired) {
+                bannerText.textContent = (state.authStatus?.publishAuthNotice || "").trim()
+                    || (authExpired
+                        ? "X 发推授权已失效，自动引用转发与定时发布已暂停，请重新授权"
+                        : "自动引用转发已开启，请完成 X 发推二次授权");
+                if (bannerBtn) {
+                    bannerBtn.textContent = authExpired ? "重新授权" : "去授权";
+                    bannerBtn.dataset.bannerAction = "reauth-publish";
+                }
+                banner.hidden = false;
+                const uid = stableUserId(state.authStatus?.user);
+                if (authExpired && uid && state.publishAuthExpiredNotifiedForUser !== uid) {
+                    state.publishAuthExpiredNotifiedForUser = uid;
+                    showToast("X 发推授权已失效，请点击「重新授权」恢复自动引用转发");
+                }
+            } else if (isLoggedIn() && overdue > 0) {
                 bannerText.textContent = `${overdue} 条定时逾期待确认`;
+                if (bannerBtn) {
+                    bannerBtn.textContent = "查看补发";
+                    bannerBtn.dataset.bannerAction = "overdue";
+                }
                 banner.hidden = false;
             } else {
                 banner.hidden = true;
+                if (writeOk) {
+                    state.publishAuthExpiredNotifiedForUser = "";
+                }
             }
         }
     }
@@ -10779,6 +10862,11 @@
                 state.authStatus.mediaWriteAuthorized = Boolean(body.mediaWriteAuthorized);
                 if (typeof body.offlineRefreshable === "boolean") {
                     state.authStatus.offlineRefreshable = body.offlineRefreshable;
+                }
+                if (body.writeAuthorized) {
+                    state.authStatus.publishAuthExpired = false;
+                    state.authStatus.publishAuthRequired = false;
+                    state.authStatus.publishAuthNotice = "";
                 }
             }
             state.scheduleAccess = {
@@ -11787,6 +11875,13 @@
             const action = button.dataset.assistantSourceAction;
             void runAssistantMutation("source-" + action,
                 `/sources/${encodeURIComponent(button.dataset.sourceId)}/${action}`, {});
+        });
+        ["assistantPublishAuthBar", "assistantOverviewPublishAuthBar"].forEach((barId) => {
+            $(barId)?.addEventListener("click", (event) => {
+                if (event.target.closest("[data-trigger-publish-auth]")) {
+                    void triggerPublishStepUpAuth();
+                }
+            });
         });
         $("assistantPiAgentBar")?.addEventListener("click", async (event) => {
             const btn = event.target.closest("#verifyPiAgentBtn");
@@ -13310,6 +13405,10 @@
         });
 
         $("goOverdueScheduleBtn")?.addEventListener("click", () => {
+            if ($("goOverdueScheduleBtn")?.dataset.bannerAction === "reauth-publish") {
+                void triggerPublishStepUpAuth();
+                return;
+            }
             state.scheduleFilter = "ACTION_NEEDED";
             document.querySelectorAll("#scheduleStatusFilterPills .pill-chip").forEach((c) => {
                 c.classList.toggle("active", c.dataset.sfilter === "ACTION_NEEDED");

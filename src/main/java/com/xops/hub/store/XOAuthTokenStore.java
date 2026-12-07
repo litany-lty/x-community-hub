@@ -78,7 +78,18 @@ public class XOAuthTokenStore {
         }
     }
 
+    public record PublishAuthState(
+            String accountId,
+            boolean invalidated,
+            long updatedAtEpochSec,
+            String reason
+    ) {
+    }
+
     private record CachedTokenRecord(Path path, FileTime modifiedAt, long size, Object fileKey, StoredOAuthToken token) {
+    }
+
+    private record CachedPublishStateRecord(Path path, FileTime modifiedAt, long size, Object fileKey, PublishAuthState state) {
     }
 
     private record CachedSecretKeyHolder(String sourceKey, SecretKey secretKey) {
@@ -90,6 +101,7 @@ public class XOAuthTokenStore {
     private final ObjectMapper objectMapper;
     private final SecureRandom secureRandom = new SecureRandom();
     private final ConcurrentHashMap<String, CachedTokenRecord> hotCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CachedPublishStateRecord> publishStateCache = new ConcurrentHashMap<>();
     private volatile CachedSecretKeyHolder cachedSecretKey;
 
     public XOAuthTokenStore(XOpsProperties properties, ObjectMapper objectMapper) {
@@ -194,6 +206,105 @@ public class XOAuthTokenStore {
             throw new IllegalArgumentException("非法的 X 账号 ID：" + accountId);
         }
         return Path.of(dir).resolve("users").resolve("by-id").resolve(trimmed).resolve("oauth_token_v1.enc");
+    }
+
+    Path resolvePublishStateFile(String accountId) {
+        String dir = properties.getDiskCacheDir();
+        if (dir == null || dir.isBlank() || accountId == null || accountId.isBlank()) {
+            return null;
+        }
+        String trimmed = accountId.trim();
+        if (!SAFE_ACCOUNT_ID.matcher(trimmed).matches()) {
+            throw new IllegalArgumentException("非法的 X 账号 ID：" + accountId);
+        }
+        return Path.of(dir).resolve("users").resolve("by-id").resolve(trimmed).resolve("oauth_publish_state_v1.json");
+    }
+
+    public PublishAuthState loadPublishAuthState(String accountId) {
+        Path file = resolvePublishStateFile(accountId);
+        if (file == null) {
+            return null;
+        }
+        String cacheKey = accountId.trim();
+        try {
+            if (!Files.exists(file)) {
+                publishStateCache.remove(cacheKey);
+                return null;
+            }
+            BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class);
+            long size = attrs.size();
+            CachedPublishStateRecord hit = publishStateCache.get(cacheKey);
+            if (hit != null && hit.modifiedAt().equals(attrs.lastModifiedTime()) && hit.size() == size
+                    && Objects.equals(hit.fileKey(), attrs.fileKey()) && Objects.equals(hit.path(), file)) {
+                return hit.state();
+            }
+            String json = Files.readString(file, StandardCharsets.UTF_8).trim();
+            if (json.isEmpty()) {
+                publishStateCache.remove(cacheKey);
+                return null;
+            }
+            PublishAuthState parsed = objectMapper.readValue(json, PublishAuthState.class);
+            if (parsed == null || !cacheKey.equals(parsed.accountId())) {
+                publishStateCache.remove(cacheKey);
+                return null;
+            }
+            if (publishStateCache.size() >= MAX_HOT_CACHE_ENTRIES && !publishStateCache.containsKey(cacheKey)) {
+                Iterator<String> it = publishStateCache.keySet().iterator();
+                if (it.hasNext()) {
+                    it.next();
+                    it.remove();
+                }
+            }
+            publishStateCache.put(cacheKey, new CachedPublishStateRecord(file, attrs.lastModifiedTime(), size, attrs.fileKey(), parsed));
+            return parsed;
+        } catch (Exception ex) {
+            publishStateCache.remove(cacheKey);
+            return null;
+        }
+    }
+
+    public void recordPublishAuthValid(String accountId, long updatedAtEpochSec) {
+        savePublishAuthState(new PublishAuthState(
+                accountId != null ? accountId.trim() : "",
+                false,
+                updatedAtEpochSec,
+                ""
+        ));
+    }
+
+    public void markPublishAuthInvalidated(String accountId, String reason, long updatedAtEpochSec) {
+        savePublishAuthState(new PublishAuthState(
+                accountId != null ? accountId.trim() : "",
+                true,
+                updatedAtEpochSec,
+                reason != null ? reason.trim() : ""
+        ));
+    }
+
+    private void savePublishAuthState(PublishAuthState state) {
+        if (state == null || state.accountId() == null || state.accountId().isBlank()) {
+            return;
+        }
+        Path file = resolvePublishStateFile(state.accountId());
+        if (file == null) {
+            return;
+        }
+        String cacheKey = state.accountId().trim();
+        Path tmp = null;
+        try {
+            Files.createDirectories(file.getParent());
+            String json = objectMapper.writeValueAsString(state);
+            tmp = Files.createTempFile(file.getParent(), "oauth_publish_state_v1.", ".tmp");
+            setOwnerOnlyPermissions(tmp);
+            Files.writeString(tmp, json, StandardCharsets.UTF_8);
+            atomicReplace(tmp, file);
+            setOwnerOnlyPermissions(file);
+            publishStateCache.remove(cacheKey);
+        } catch (Exception ignored) {
+            publishStateCache.remove(cacheKey);
+        } finally {
+            deleteQuietly(tmp);
+        }
     }
 
     private String encrypt(String plaintext) throws Exception {

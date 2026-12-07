@@ -338,6 +338,35 @@ public class ScheduledTweetService {
         return latest;
     }
 
+    public record AccountScheduleAuthHint(boolean hasPendingJobs, boolean hasAuthFailure) {
+    }
+
+    public AccountScheduleAuthHint inspectScheduleAuthHint(String accountId, String username) {
+        if (accountId == null || accountId.isBlank() || !SAFE_ID_PATTERN.matcher(accountId).matches()) {
+            return new AccountScheduleAuthHint(false, false);
+        }
+        boolean hasPending = false;
+        boolean hasAuthFailure = false;
+        synchronized (accountLock(accountId)) {
+            QueueStorage queue = loadQueueLocked(accountId, username);
+            for (ScheduledTweetJob job : queue.jobs()) {
+                if (job.status() == ScheduledTweetStatus.SCHEDULED
+                        || job.status() == ScheduledTweetStatus.RESEND_QUEUED
+                        || job.status() == ScheduledTweetStatus.SENDING
+                        || job.status() == ScheduledTweetStatus.OVERDUE_CONFIRM_REQUIRED) {
+                    hasPending = true;
+                }
+                if ((job.status() == ScheduledTweetStatus.FAILED
+                        || job.status() == ScheduledTweetStatus.OVERDUE_CONFIRM_REQUIRED)
+                        && (XOAuthService.isRejectedGrantMessage(job.lastError())
+                            || (job.lastError() != null && job.lastError().contains("二次授权")))) {
+                    hasAuthFailure = true;
+                }
+            }
+        }
+        return new AccountScheduleAuthHint(hasPending, hasAuthFailure);
+    }
+
     public ScheduledTweetListResponse listJobs(String accountId, String username) {
         validateSafeId(accountId, "accountId");
         long nowMs = clock.millis();

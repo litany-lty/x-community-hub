@@ -46,7 +46,8 @@ public class AutoRepostService {
     static final long RECENT_REPOST_FALLBACK_MAX_AGE_MS = 30L * 24L * 60L * 60_000L;
     static final long REWRITE_MAX_AGE_MS = 30L * 24L * 60L * 60_000L;
     public static final long SAME_AUTHOR_COOLDOWN_MS = 16L * 60L * 60_000L;
-    public static final long OWNER_TWEET_BASE_INTERVAL_MS = 2L * 60L * 60_000L;
+    public static final long OWNER_TWEET_BASE_INTERVAL_MS = 3L * 60L * 60_000L;
+    public static final int OWNER_TWEET_BASE_HOURS = (int) (OWNER_TWEET_BASE_INTERVAL_MS / 3_600_000L);
     public static final int OWNER_TWEET_MIN_JITTER_MINUTES = 1;
     public static final int OWNER_TWEET_MAX_JITTER_MINUTES = 20;
     private static final long HOT_CONTEXT_WINDOW_MS = 48L * 60L * 60_000L;
@@ -597,11 +598,11 @@ public class AutoRepostService {
         String blockingReasonText() {
             if (globalCdActive && authorCdActive) {
                 long remHrs = Math.max(1L, (authorRemainingMinutes + 59L) / 60L);
-                return "全局 CD（2小时+" + globalJitterMinutes + "分钟，余约 " + globalRemainingMinutes
+                return "全局 CD（" + OWNER_TWEET_BASE_HOURS + "小时+" + globalJitterMinutes + "分钟，余约 " + globalRemainingMinutes
                         + " 分钟）与账号 16h CD（余约 " + remHrs + " 小时）均未解除";
             }
             if (globalCdActive) {
-                return "全局 CD 冷却中（距我账号上一条推文不足 2小时+" + globalJitterMinutes
+                return "全局 CD 冷却中（距我账号上一条推文不足 " + OWNER_TWEET_BASE_HOURS + "小时+" + globalJitterMinutes
                         + "分钟，还差约 " + globalRemainingMinutes + " 分钟）";
             }
             if (authorCdActive) {
@@ -621,7 +622,7 @@ public class AutoRepostService {
             root.putObject("globalCd")
                     .put("label", "全局 CD")
                     .put("active", globalCdActive)
-                    .put("baseHours", 2)
+                    .put("baseHours", OWNER_TWEET_BASE_HOURS)
                     .put("jitterMinutes", globalJitterMinutes)
                     .put("requiredMinutes", globalRequiredMinutes)
                     .put("remainingMinutes", globalRemainingMinutes)
@@ -1644,8 +1645,8 @@ public class AutoRepostService {
                     : 0L;
             String baseReason = out.path("baseReason").asText(out.path("reason").asText(""));
             String gapHint = ownerGapBlocked
-                    ? "距我账号上一条推文不足 2小时+" + jitterMin + "分钟（还差约 " + remMin + " 分钟）"
-                    : "触发我账号 2小时+N分钟 发推间隔保护";
+                    ? "距我账号上一条推文不足 " + OWNER_TWEET_BASE_HOURS + "小时+" + jitterMin + "分钟（还差约 " + remMin + " 分钟）"
+                    : "触发我账号 " + OWNER_TWEET_BASE_HOURS + "小时+N分钟 发推间隔保护";
             out.put("baseReason", baseReason)
                     .put("wouldAutoRepost", false)
                     .put("ownerCooldownBlocked", true)
@@ -3001,6 +3002,18 @@ public class AutoRepostService {
         }
     }
 
+    private void probeOwnerWriteTokenLiveness() {
+        if (oauthService == null || store == null) return;
+        try {
+            ObjectNode owner = store.tx(AssistantStore.Tx::ownerBinding);
+            String ownerId = owner == null ? "" : owner.path("accountId").asText("").strip();
+            if (!ownerId.isBlank()) {
+                oauthService.verifyWriteTokenLiveness(ownerId);
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
     @org.springframework.scheduling.annotation.Scheduled(
             fixedDelayString = "${xops.auto-repost-patrol-ms:1800000}",
             initialDelayString = "${xops.auto-repost-patrol-initial-delay-ms:60000}"
@@ -3010,10 +3023,12 @@ public class AutoRepostService {
         long nowMs = clock.millis();
         if (isInAutoRepostQuietWindow(nowMs)) {
             scheduleQuietWindowEndWakeup(nowMs);
+            executor.submit(this::probeOwnerWriteTokenLiveness);
             return;
         }
         executor.submit(() -> {
             try {
+                probeOwnerWriteTokenLiveness();
                 runOwnerIdleRepostPatrol();
             } catch (Exception ex) {
                 log.warn("Scheduled @elidlicom idle auto-repost patrol failed: {}", ex.getMessage());
@@ -3023,7 +3038,7 @@ public class AutoRepostService {
 
     /**
      * Shared interval dispatcher for the configured Beijing publishing window:
-     * enforces the single global @elidlicom time lock (2h + 1~20m jitter or configured minutes),
+     * enforces the single global @elidlicom time lock (3h + 1~20m jitter or configured minutes),
      * coordinates both Auto Quote-Repost and High-Traffic Pure-Text Wash-Rewrite, and schedules
      * the exact next wakeup so multiple interval sends happen reliably across the active window.
      */
@@ -5412,7 +5427,7 @@ public class AutoRepostService {
             if (requiredGapMs > 0L && latestOwnerAt > 0L && nowMs - latestOwnerAt >= 0L && nowMs - latestOwnerAt < requiredGapMs) {
                 int jitterMin = resolveOwnerTweetJitterMinutes(latestOwnerAt);
                 long remMin = Math.max(1L, (requiredGapMs - (nowMs - latestOwnerAt) + 59_999L) / 60_000L);
-                throw new XDataProviderException(409, "全局时间锁冷却中（距上一条推文未满 2小时+" + jitterMin + "分钟，还差约 " + remMin + " 分钟）");
+                throw new XDataProviderException(409, "全局时间锁冷却中（距上一条推文未满 " + OWNER_TWEET_BASE_HOURS + "小时+" + jitterMin + "分钟，还差约 " + remMin + " 分钟）");
             }
             String existingText = existing.path("rewrittenText").asText("").strip();
             ObjectNode liveMat = tx.rewriteMaterial(materialId, nowMs);

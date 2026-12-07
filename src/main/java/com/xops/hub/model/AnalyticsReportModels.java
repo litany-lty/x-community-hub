@@ -766,8 +766,25 @@ public final class AnalyticsReportModels {
             boolean writeAuthorized,
             boolean mediaWriteAuthorized,
             boolean offlineRefreshable,
-            boolean ownerAllPermissions
+            boolean ownerAllPermissions,
+            boolean publishAuthExpired,
+            boolean publishAuthRequired,
+            String publishAuthNotice
     ) {
+        public AuthStatusResponse(
+                boolean oauthConfigured,
+                String suggestedCallbackUrl,
+                boolean loggedIn,
+                AuthenticatedXUser user,
+                boolean writeAuthorized,
+                boolean mediaWriteAuthorized,
+                boolean offlineRefreshable,
+                boolean ownerAllPermissions
+        ) {
+            this(oauthConfigured, suggestedCallbackUrl, loggedIn, user, writeAuthorized, mediaWriteAuthorized,
+                    offlineRefreshable, ownerAllPermissions, false, false, "");
+        }
+
         public AuthStatusResponse(
                 boolean oauthConfigured,
                 String suggestedCallbackUrl,
@@ -777,7 +794,7 @@ public final class AnalyticsReportModels {
                 boolean mediaWriteAuthorized,
                 boolean offlineRefreshable
         ) {
-            this(oauthConfigured, suggestedCallbackUrl, loggedIn, user, writeAuthorized, mediaWriteAuthorized, offlineRefreshable, false);
+            this(oauthConfigured, suggestedCallbackUrl, loggedIn, user, writeAuthorized, mediaWriteAuthorized, offlineRefreshable, false, false, false, "");
         }
 
         public AuthStatusResponse(
@@ -788,7 +805,7 @@ public final class AnalyticsReportModels {
                 boolean writeAuthorized,
                 boolean mediaWriteAuthorized
         ) {
-            this(oauthConfigured, suggestedCallbackUrl, loggedIn, user, writeAuthorized, mediaWriteAuthorized, false, false);
+            this(oauthConfigured, suggestedCallbackUrl, loggedIn, user, writeAuthorized, mediaWriteAuthorized, false, false, false, false, "");
         }
 
         public AuthStatusResponse(
@@ -797,7 +814,7 @@ public final class AnalyticsReportModels {
                 boolean loggedIn,
                 AuthenticatedXUser user
         ) {
-            this(oauthConfigured, suggestedCallbackUrl, loggedIn, user, false, false, false, false);
+            this(oauthConfigured, suggestedCallbackUrl, loggedIn, user, false, false, false, false, false, false, "");
         }
     }
 
