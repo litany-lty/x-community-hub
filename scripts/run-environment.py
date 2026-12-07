@@ -220,6 +220,7 @@ def main():
         options.update({
             "xops.default-provider": "DEMO",
             "xops.fxtwitter-enabled": "false",
+            "xops.syndication-enabled": "false",
             "xops.twitterapi-io-key": "",
             "xops.official-bearer-token": "",
             "xops.oauth-client-id": "",

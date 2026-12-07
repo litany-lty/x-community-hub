@@ -79,6 +79,10 @@ public final class FxTwitterClient {
             Route route = route(paidUrl);
             return switch (route.path()) {
                 case "/twitter/user/info" -> validProfileSelector(route.query().get("userName"));
+                case "/twitter/user/followings", "/twitter/user/followers" ->
+                        validProfileSelector(route.query().get("userName"))
+                        && (route.query().getOrDefault("cursor", "").isEmpty()
+                            || route.query().get("cursor").startsWith(CURSOR_PREFIX));
                 case "/twitter/user/last_tweets" -> !isTimelineCircuitOpen()
                         && validProfileSelector(route.query().get("userName"))
                         && (route.query().getOrDefault("cursor", "").isEmpty()
@@ -121,6 +125,19 @@ public final class FxTwitterClient {
                     out.set("data", user);
                     return out;
                 });
+            }
+            case "/twitter/user/followings", "/twitter/user/followers" -> {
+                String selector = route.query().get("userName");
+                String cursor = route.query().getOrDefault("cursor", "");
+                if (cursor.equals(CURSOR_PREFIX)) yield CompletableFuture.failedFuture(invalid("公开数据分页游标无效"));
+                String rawCursor = cursor.isEmpty() ? "" : cursor.substring(CURSOR_PREFIX.length());
+                boolean followings = "/twitter/user/followings".equals(route.path());
+                String direction = followings ? "following" : "followers";
+                String primaryKey = followings ? "followings" : "followers";
+                String path = "/profile/" + encode(selector) + "/" + direction + "?count=100"
+                        + (rawCursor.isEmpty() ? "" : "&cursor=" + encode(rawCursor));
+                yield mapCancellable(request(path, deadline, requestStarted, null),
+                        fetched -> graphPage(fetched, primaryKey, rawCursor));
             }
             case "/twitter/user/last_tweets" -> {
                 String selector = route.query().get("userName");
@@ -205,6 +222,8 @@ public final class FxTwitterClient {
         Object timelineAttempt = statusesPathOuter ? new Object() : null;
         CompletableFuture<Fetched> future = executor.submitAsync(() -> {
             boolean statusesPath = path.startsWith("/profile/") && path.contains("/statuses");
+            boolean graphPath = path.startsWith("/profile/")
+                    && (path.contains("/followers") || path.contains("/following"));
             boolean loopbackBase = isLoopbackBaseUrl(base);
             long requestCapMs = (searchPath && !loopbackBase) ? SEARCH_HTTP_TIMEOUT_MS : 10_000L;
             boolean startedMarked = false;
@@ -252,12 +271,14 @@ public final class FxTwitterClient {
                             tripSearchCircuit("HTTP " + code);
                         }
                         int failureStatus = (code == 503) ? 503
-                                : (!statusesPath && path.startsWith("/profile/") && code == 404) ? 404
+                                : (!statusesPath && !graphPath && path.startsWith("/profile/") && code == 404) ? 404
                                 : 502;
                         lastFailure = new XDataProviderException(failureStatus, "公开数据服务暂不可用（HTTP " + code + "）");
                         boolean transientStatuses404 = statusesPath && code == 404 && isTransientTimeline404(response.body());
+                        boolean transientGraph404 = graphPath && code == 404 && isTransientTimeline404(response.body());
                         boolean transientHttp = !searchUnavailable
-                                && (code == 429 || code == 500 || code == 502 || code == 503 || code == 504 || transientStatuses404);
+                                && (code == 429 || code == 500 || code == 502 || code == 503 || code == 504
+                                    || transientStatuses404 || transientGraph404);
                         if (transientHttp && attempt < MAX_INLINE_IDEMPOTENT_RETRIES
                                 && Duration.between(Instant.now(), deadline).toMillis() >= MIN_INLINE_RETRY_BUDGET_MS) {
                             continue;
@@ -284,7 +305,7 @@ public final class FxTwitterClient {
                         lastFailure = new XDataProviderException(bodyCode == 503 ? 503 : 502, "公开数据服务返回异常状态");
                         boolean transientBodyCode = !searchPath
                                 && (bodyCode == 429 || bodyCode == 500 || bodyCode == 502 || bodyCode == 503 || bodyCode == 504
-                                    || (statusesPath && bodyCode == 404 && json != null && json.has("results")));
+                                    || ((statusesPath || graphPath) && bodyCode == 404 && json != null && json.has("results")));
                         if (transientBodyCode && attempt < MAX_INLINE_IDEMPOTENT_RETRIES
                                 && Duration.between(Instant.now(), deadline).toMillis() >= MIN_INLINE_RETRY_BUDGET_MS) {
                             continue;
@@ -840,6 +861,140 @@ public final class FxTwitterClient {
 
     record Badge(String id, String handle, boolean blue) {}
 
+    /**
+     * Secondary free verifier via X's public Syndication CDN.
+     * Returns ONLY tweet IDs with an explicit permanent-deletion TweetTombstone;
+     * live tweets, protected/locked notices, HTTP errors, and timeouts remain unconfirmed.
+     */
+    CompletableFuture<Set<String>> confirmDeletedViaSyndicationAsync(List<String> tweetIds, Instant deadline) {
+        if (!properties.isSyndicationEnabled() || tweetIds == null || tweetIds.isEmpty()
+                || deadline == null || !Instant.now().isBefore(deadline)) {
+            return CompletableFuture.completedFuture(Set.of());
+        }
+        String base = properties.getSyndicationBaseUrl();
+        if (base == null || base.isBlank()) {
+            return CompletableFuture.completedFuture(Set.of());
+        }
+        String cleanBase = base.replaceAll("/+$", "");
+        List<String> validIds = tweetIds.stream()
+                .filter(id -> id != null && TWEET_ID.matcher(id).matches())
+                .distinct()
+                .toList();
+        if (validIds.isEmpty()) {
+            return CompletableFuture.completedFuture(Set.of());
+        }
+        SyndicationBatch batch = new SyndicationBatch(cleanBase, validIds, deadline);
+        batch.result.whenComplete((value, error) -> {
+            if (batch.result.isCancelled()) batch.active.forEach(f -> f.cancel(true));
+        });
+        syndicationGroup(batch, 0);
+        return batch.result;
+    }
+
+    private void syndicationGroup(SyndicationBatch batch, int offset) {
+        if (batch.result.isDone()) return;
+        if (offset >= batch.ids.size() || !Instant.now().isBefore(batch.deadline)) {
+            batch.result.complete(Set.copyOf(batch.confirmedDeleted));
+            return;
+        }
+        int end = Math.min(offset + 4, batch.ids.size());
+        List<CompletableFuture<?>> group = new ArrayList<>();
+        for (int i = offset; i < end; i++) {
+            String id = batch.ids.get(i);
+            CompletableFuture<Boolean> req = checkSyndicationTombstoneAsync(batch.baseUrl, id, batch.deadline);
+            batch.active.add(req);
+            if (batch.result.isCancelled()) req.cancel(true);
+            group.add(req.handle((deleted, error) -> {
+                batch.active.remove(req);
+                if (error == null && Boolean.TRUE.equals(deleted)) {
+                    batch.confirmedDeleted.add(id);
+                }
+                return null;
+            }));
+        }
+        CompletableFuture.allOf(group.toArray(CompletableFuture[]::new))
+                .whenComplete((unused, error) -> syndicationGroup(batch, end));
+    }
+
+    private CompletableFuture<Boolean> checkSyndicationTombstoneAsync(String baseUrl, String id, Instant deadline) {
+        long remaining = Duration.between(Instant.now(), deadline).toMillis();
+        if (remaining <= 0) return CompletableFuture.completedFuture(Boolean.FALSE);
+        String url = baseUrl + "/tweet-result?id=" + encode(id) + "&lang=en&token=" + encode(syndicationToken(id));
+        return executor.submitAsync(() -> {
+            long timeLeft = Duration.between(Instant.now(), deadline).toMillis();
+            if (timeLeft <= 0 || Thread.currentThread().isInterrupted()) return Boolean.FALSE;
+            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofMillis(Math.min(6_000L, timeLeft)))
+                    .header("Accept", "application/json")
+                    .header("User-Agent", USER_AGENT)
+                    .GET()
+                    .build();
+            try {
+                HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (response.statusCode() != 200) return Boolean.FALSE;
+                JsonNode json = mapper.readTree(response.body());
+                if (json == null || !json.isObject()) return Boolean.FALSE;
+                if (!"TweetTombstone".equals(json.path("__typename").asText())) return Boolean.FALSE;
+                String text = json.path("tombstone").path("text").path("text").asText("");
+                return isPermanentDeletionTombstone(text);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return Boolean.FALSE;
+            } catch (IOException | RuntimeException ex) {
+                return Boolean.FALSE;
+            }
+        }).orTimeout(remaining, TimeUnit.MILLISECONDS).exceptionally(ex -> Boolean.FALSE);
+    }
+
+    static boolean isPermanentDeletionTombstone(String text) {
+        if (text == null || text.isBlank()) return false;
+        String lower = text.toLowerCase(Locale.ROOT);
+        if (lower.contains("protected") || lower.contains("limits who can view")
+                || lower.contains("unable to view") || lower.contains("age-restricted")) {
+            return false;
+        }
+        return lower.contains("deleted") || lower.contains("no longer exists");
+    }
+
+    static String syndicationToken(String tweetId) {
+        try {
+            double val = (Double.parseDouble(tweetId) / 1e15d) * Math.PI;
+            if (!Double.isFinite(val) || val <= 0d) return "4";
+            long whole = (long) Math.floor(val);
+            double frac = val - whole;
+            StringBuilder raw = new StringBuilder(Long.toString(whole, 36));
+            for (int i = 0; i < 10 && frac > 1e-12d; i++) {
+                frac *= 36d;
+                int digit = (int) Math.floor(frac);
+                raw.append(Character.forDigit(Math.min(35, Math.max(0, digit)), 36));
+                frac -= digit;
+            }
+            StringBuilder cleaned = new StringBuilder(raw.length());
+            for (int i = 0; i < raw.length(); i++) {
+                char c = raw.charAt(i);
+                if (c != '0' && c != '.') cleaned.append(c);
+            }
+            return cleaned.isEmpty() ? "4" : cleaned.toString();
+        } catch (RuntimeException ex) {
+            return "4";
+        }
+    }
+
+    private static final class SyndicationBatch {
+        final String baseUrl;
+        final List<String> ids;
+        final Instant deadline;
+        final Set<String> confirmedDeleted = ConcurrentHashMap.newKeySet();
+        final Set<CompletableFuture<?>> active = ConcurrentHashMap.newKeySet();
+        final CompletableFuture<Set<String>> result = new CompletableFuture<>();
+
+        SyndicationBatch(String baseUrl, List<String> ids, Instant deadline) {
+            this.baseUrl = baseUrl;
+            this.ids = ids;
+            this.deadline = deadline;
+        }
+    }
+
     /** Read badge evidence only; this page does not establish membership or change pagination in the relationship graph. */
     CompletableFuture<List<Badge>> readBadgePage(String ownerId, String direction, Instant deadline) {
         String path = "/profile/" + encode("id:" + ownerId) + "/" + direction + "?count=100";
@@ -866,7 +1021,32 @@ public final class FxTwitterClient {
         return "individual".equals(verification.path("type").asText()) ? Boolean.TRUE : null;
     }
 
+    private ObjectNode graphPage(Fetched fetched, String primaryKey, String requestedRawCursor) {
+        JsonNode rows = fetched.body().get("results");
+        if (rows == null || !rows.isArray()) throw invalid("公开关注名单缺少结果数组");
+        ObjectNode out = envelope();
+        ArrayNode users = out.putArray(primaryKey);
+        for (JsonNode raw : rows) {
+            String handle = raw.path("screen_name").asText("");
+            if (!raw.isObject() || !"profile".equals(raw.path("type").asText())
+                    || !validId(raw.get("id"), USER_ID) || !HANDLE.matcher(handle).matches()) {
+                continue;
+            }
+            users.add(user(raw, false));
+        }
+        String bottom = fetched.body().path("cursor").path("bottom").asText("").trim();
+        boolean hasMore = !users.isEmpty() && !bottom.isEmpty()
+                && !"0".equals(bottom) && !bottom.startsWith("0|") && !bottom.equals(requestedRawCursor);
+        out.put("has_next_page", hasMore);
+        out.put("next_cursor", hasMore ? CURSOR_PREFIX + bottom : "");
+        return out;
+    }
+
     private ObjectNode user(JsonNode raw) {
+        return user(raw, true);
+    }
+
+    private ObjectNode user(JsonNode raw, boolean requireCounts) {
         if (!raw.isObject() || !validId(raw.get("id"), USER_ID)
                 || !HANDLE.matcher(raw.path("screen_name").asText("")).matches()) throw invalid("公开账号身份字段无效");
         ObjectNode out = envelope();
@@ -875,9 +1055,9 @@ public final class FxTwitterClient {
                 {"banner_url", "coverPicture"}, {"joined", "createdAt"}}) {
             if (raw.path(field[0]).isTextual()) out.set(field[1], raw.get(field[0]).deepCopy());
         }
-        copyCount(raw, "followers", out, "followers", true, Integer.MAX_VALUE);
-        copyCount(raw, "following", out, "following", true, Integer.MAX_VALUE);
-        copyCount(raw, "statuses", out, "statusesCount", true, Integer.MAX_VALUE);
+        copyCount(raw, "followers", out, "followers", requireCounts, Integer.MAX_VALUE);
+        copyCount(raw, "following", out, "following", requireCounts, Integer.MAX_VALUE);
+        copyCount(raw, "statuses", out, "statusesCount", requireCounts, Integer.MAX_VALUE);
         Boolean blue = individualBlue(raw);
         if (blue != null) out.put("isBlueVerified", blue.booleanValue());
         return out;

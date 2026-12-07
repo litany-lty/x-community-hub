@@ -287,6 +287,55 @@ class SelectiveFreeRoutingTest {
     }
 
     @Test
+    void paidSwitchOffNeverCallsTwitterApiIoEvenWithConfiguredKeyAndUnavailableFreeSearch() throws Exception {
+        AtomicInteger paidHits = new AtomicInteger();
+        HttpServer paidServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        paidServer.createContext("/", ex -> {
+            paidHits.incrementAndGet();
+            ObjectNode root = MAPPER.createObjectNode().put("has_next_page", false);
+            root.putArray("tweets");
+            byte[] bytes = MAPPER.writeValueAsBytes(root);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, bytes.length);
+            ex.getResponseBody().write(bytes);
+            ex.close();
+        });
+        paidServer.start();
+
+        HttpServer freeServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        freeServer.createContext("/2/search", ex -> {
+            byte[] err = "{\"code\":503,\"message\":\"search unavailable\"}".getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(503, err.length);
+            ex.getResponseBody().write(err);
+            ex.close();
+        });
+        freeServer.start();
+
+        XOpsProperties props = new XOpsProperties();
+        props.setTwitterapiIoKey("valid-test-key");
+        props.setTwitterapiIoPaidEnabled(false);
+        props.setTwitterapiIoBaseUrl("http://127.0.0.1:" + paidServer.getAddress().getPort());
+        props.setFxtwitterEnabled(true);
+        props.setFxtwitterBaseUrl("http://127.0.0.1:" + freeServer.getAddress().getPort() + "/2");
+        props.setDiskCacheDir(temp.resolve("cache-paid-off").toString());
+        assertThat(props.hasTwitterApiIoKey()).isFalse();
+
+        SharedApiExecutor pool = new SharedApiExecutor(props);
+        try {
+            TwitterApiIoProvider provider = new TwitterApiIoProvider(props, MAPPER, pool);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    provider.fetchInboundTextPage("alice", "1001", "", 20, Instant.now().plusSeconds(10)))
+                    .isInstanceOf(XDataProviderException.class);
+            assertThat(paidHits.get()).isZero();
+        } finally {
+            pool.shutdown();
+            paidServer.stop(0);
+            freeServer.stop(0);
+        }
+    }
+
+    @Test
     void metricFailureDoesNotAbortConcurrentStreamPaginationAndMissingMetricVerifiesViaPaidWhenConfigured() throws Exception {
         Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
         AtomicInteger searchPageCalls = new AtomicInteger();
@@ -723,6 +772,229 @@ class SelectiveFreeRoutingTest {
             pool.shutdown();
             paidServer.stop(0);
             freeServer.stop(0);
+        }
+    }
+
+    @Test
+    void freeFollowGraphPaginatesViaFxTwitterRetriesTransient404AndNeverCallsPaidRelations() throws Exception {
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+        AtomicInteger paidHits = new AtomicInteger();
+        AtomicInteger followerAttempts = new AtomicInteger();
+
+        HttpServer paidServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        paidServer.createContext("/", ex -> {
+            paidHits.incrementAndGet();
+            ex.sendResponseHeaders(500, -1);
+            ex.close();
+        });
+        paidServer.start();
+
+        HttpServer freeServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        freeServer.createContext("/2/", ex -> {
+            String path = ex.getRequestURI().getPath();
+            String rawQuery = ex.getRequestURI().getRawQuery();
+            ObjectNode body = MAPPER.createObjectNode().put("code", 200);
+            if (path.equals("/2/profile/alice")) {
+                body.set("user", freeUser("1001", "alice", 3, 2));
+            } else if (path.equals("/2/profile/alice/following")) {
+                boolean page2 = rawQuery != null && rawQuery.contains("cursor=100%7C200");
+                body.putObject("cursor").put("bottom", page2 ? "0|999" : "100|200");
+                ArrayNode results = body.putArray("results");
+                if (!page2) {
+                    ObjectNode fg1 = freeUser("2001", "fg_new", 50, 10);
+                    fg1.withObject("/verification").put("verified", true).put("type", "individual");
+                    results.add(fg1);
+                } else {
+                    results.add(freeUser("2002", "fg_old", 30, 5));
+                }
+            } else if (path.equals("/2/profile/alice/followers")) {
+                if (followerAttempts.incrementAndGet() == 1) {
+                    byte[] err = "{\"code\":404,\"results\":[],\"cursor\":{\"top\":null,\"bottom\":null}}"
+                            .getBytes(StandardCharsets.UTF_8);
+                    ex.getResponseHeaders().set("Content-Type", "application/json");
+                    ex.sendResponseHeaders(404, err.length);
+                    ex.getResponseBody().write(err);
+                    ex.close();
+                    return;
+                }
+                body.putObject("cursor").put("bottom", "0|888");
+                ArrayNode results = body.putArray("results");
+                results.add(freeUser("3001", "fan_one", 12, 4));
+                results.add(freeUser("3002", "fan_two", 8, 2));
+            } else if (path.equals("/2/profile/alice/statuses")) {
+                body.putObject("cursor").put("bottom", "");
+                body.putArray("results").add(freeStatus("9101", "1001", "alice", now.minusSeconds(60)));
+            } else if (path.equals("/2/search")) {
+                body.putObject("cursor").put("bottom", "");
+                body.putArray("results");
+            } else {
+                ex.sendResponseHeaders(404, -1);
+                ex.close();
+                return;
+            }
+            byte[] bytes = MAPPER.writeValueAsBytes(body);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, bytes.length);
+            ex.getResponseBody().write(bytes);
+            ex.close();
+        });
+        freeServer.start();
+
+        XOpsProperties props = new XOpsProperties();
+        props.setTwitterapiIoKey("valid-test-key");
+        props.setTwitterapiIoPaidEnabled(false);
+        props.setTwitterapiIoBaseUrl("http://127.0.0.1:" + paidServer.getAddress().getPort());
+        props.setFxtwitterEnabled(true);
+        props.setFxtwitterBaseUrl("http://127.0.0.1:" + freeServer.getAddress().getPort() + "/2");
+        props.setDiskCacheDir(temp.resolve("cache-free-graph").toString());
+
+        SharedApiExecutor pool = new SharedApiExecutor(props);
+        try {
+            TwitterApiIoProvider provider = new TwitterApiIoProvider(props, MAPPER, pool);
+            var outcome = provider.syncStoreByHours("alice", null, 24, false, true, null, "1001");
+            var store = outcome.store();
+            assertThat(paidHits.get()).isZero();
+            assertThat(followerAttempts.get()).isEqualTo(2);
+            assertThat(store.hasGraph()).isTrue();
+            assertThat(store.graphRefreshFailed()).isFalse();
+            assertThat(store.followings()).containsExactly("fg_new", "fg_old");
+            assertThat(store.followingsTruncated()).isFalse();
+            assertThat(store.followers()).containsExactly("fan_one", "fan_two");
+            assertThat(store.followersTruncated()).isTrue();
+            assertThat(store.users().get("fg_new").verified()).isTrue();
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    provider.continueRelationships("alice", store, "1001"))
+                    .isInstanceOf(XDataProviderException.class)
+                    .hasMessageContaining("已停用付费接口");
+            assertThat(paidHits.get()).isZero();
+        } finally {
+            pool.shutdown();
+            paidServer.stop(0);
+            freeServer.stop(0);
+        }
+    }
+
+    @Test
+    void syndicationConfirmsDeletedTombstonesForFreeWhilePreservingLiveAndProtectedTweets() throws Exception {
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+        Instant created = now.minusSeconds(3600);
+        AtomicInteger paidHits = new AtomicInteger();
+        AtomicInteger syndHits = new AtomicInteger();
+
+        HttpServer paidServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        paidServer.createContext("/", ex -> {
+            paidHits.incrementAndGet();
+            ex.sendResponseHeaders(500, -1);
+            ex.close();
+        });
+        paidServer.start();
+
+        HttpServer freeServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        freeServer.createContext("/2/", ex -> {
+            String path = ex.getRequestURI().getPath();
+            ObjectNode body = MAPPER.createObjectNode().put("code", 200);
+            if (path.equals("/2/profile/alice")) {
+                body.set("user", freeUser("1001", "alice", 0, 0));
+            } else if (path.equals("/2/profile/alice/statuses")) {
+                body.putObject("cursor").put("bottom", "");
+                body.putArray("results");
+            } else if (path.equals("/2/search")) {
+                body.putObject("cursor").put("bottom", "");
+                body.putArray("results");
+            } else if (path.equals("/2/status/101")) {
+                body.set("status", freeStatus("101", "1001", "alice", created).put("likes", 99).put("quotes", 0));
+            } else if (path.equals("/2/status/102") || path.equals("/2/status/103") || path.equals("/2/status/104")) {
+                byte[] err = "{\"code\":404,\"message\":\"NOT_FOUND\"}".getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().set("Content-Type", "application/json");
+                ex.sendResponseHeaders(404, err.length);
+                ex.getResponseBody().write(err);
+                ex.close();
+                return;
+            } else {
+                ex.sendResponseHeaders(404, -1);
+                ex.close();
+                return;
+            }
+            byte[] bytes = MAPPER.writeValueAsBytes(body);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, bytes.length);
+            ex.getResponseBody().write(bytes);
+            ex.close();
+        });
+        freeServer.start();
+
+        HttpServer syndServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        syndServer.createContext("/tweet-result", ex -> {
+            syndHits.incrementAndGet();
+            String q = ex.getRequestURI().getRawQuery();
+            String json;
+            if (q != null && q.contains("id=102")) {
+                json = "{\"__typename\":\"TweetTombstone\",\"tombstone\":{\"text\":{\"text\":\"This post was deleted by the post author. Learn more\"}}}";
+            } else if (q != null && q.contains("id=103")) {
+                json = "{\"__typename\":\"TweetTombstone\",\"tombstone\":{\"text\":{\"text\":\"You're unable to view this Post because this account owner limits who can view their Posts.\"}}}";
+            } else if (q != null && q.contains("id=104")) {
+                json = "{\"__typename\":\"Tweet\",\"id_str\":\"104\",\"text\":\"still alive\"}";
+            } else {
+                ex.sendResponseHeaders(404, -1);
+                ex.close();
+                return;
+            }
+            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, bytes.length);
+            ex.getResponseBody().write(bytes);
+            ex.close();
+        });
+        syndServer.start();
+
+        XOpsProperties props = new XOpsProperties();
+        props.setTwitterapiIoKey("valid-test-key");
+        props.setTwitterapiIoPaidEnabled(false);
+        props.setTwitterapiIoBaseUrl("http://127.0.0.1:" + paidServer.getAddress().getPort());
+        props.setFxtwitterEnabled(true);
+        props.setFxtwitterBaseUrl("http://127.0.0.1:" + freeServer.getAddress().getPort() + "/2");
+        props.setSyndicationEnabled(true);
+        props.setSyndicationBaseUrl("http://127.0.0.1:" + syndServer.getAddress().getPort());
+        props.setDiskCacheDir(temp.resolve("cache-syndication").toString());
+
+        SharedApiExecutor pool = new SharedApiExecutor(props);
+        try {
+            TwitterApiIoProvider provider = new TwitterApiIoProvider(props, MAPPER, pool);
+            var owner = new XUserSummary("1001", "alice", "Alice", "", "", false, 0, 0, 10, "");
+            var cov = List.of(new long[]{now.minusSeconds(86400L * 30).getEpochSecond(), now.minusSeconds(60).getEpochSecond()});
+            var graph = new AccountStore.GraphUpdate(List.of(), List.of(), Set.of(), false, false, false, false);
+            var seedTweets = List.of(
+                    new RawTweet("101", "live", created, TweetKind.POST, null, null, List.of(), false, false, 10, 1, 0, 0, 0),
+                    new RawTweet("102", "deleted", created.minusSeconds(1), TweetKind.POST, null, null, List.of(), false, false, 10, 1, 0, 0, 0),
+                    new RawTweet("103", "protected", created.minusSeconds(2), TweetKind.POST, null, null, List.of(), false, false, 10, 1, 0, 0, 0),
+                    new RawTweet("104", "still-alive", created.minusSeconds(3), TweetKind.POST, null, null, List.of(), false, false, 10, 1, 0, 0, 0)
+            );
+            var existing = AccountStore.merge(null, owner, now.minusSeconds(60), seedTweets, List.of(), cov, cov, graph);
+
+            var outcome = provider.syncStoreByHours("alice", existing, 24, true, true, null, "1001");
+            assertThat(paidHits.get()).isZero();
+            assertThat(syndHits.get()).isEqualTo(3);
+            assertThat(outcome.store().tweets()).extracting(AccountStore.StoredTweet::id)
+                    .containsExactlyInAnyOrder("101", "103", "104");
+            assertThat(outcome.store().tweets().stream().filter(t -> t.id().equals("101")).findFirst().orElseThrow().stats()[1])
+                    .isEqualTo(99);
+            assertThat(outcome.degraded()).isTrue();
+
+            // When all missing IDs are confirmed deleted by Syndication, even with paid enabled: 0 paid hits & complete!
+            props.setTwitterapiIoPaidEnabled(true);
+            var existingOnlyDeleted = AccountStore.merge(null, owner, now.minusSeconds(60),
+                    List.of(seedTweets.get(0), seedTweets.get(1)), List.of(), cov, cov, graph);
+            var clean = provider.syncStoreByHours("alice", existingOnlyDeleted, 24, true, true, null, "1001");
+            assertThat(paidHits.get()).isZero();
+            assertThat(clean.store().tweets()).extracting(AccountStore.StoredTweet::id).containsExactly("101");
+            assertThat(clean.degraded()).isFalse();
+            assertThat(clean.dailyDataComplete()).isTrue();
+        } finally {
+            pool.shutdown();
+            paidServer.stop(0);
+            freeServer.stop(0);
+            syndServer.stop(0);
         }
     }
 }

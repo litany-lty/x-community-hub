@@ -48,10 +48,15 @@ xops:
   # TwitterAPI.io API Key（集中于服务端配置文件管理，不在前端暴露）
   twitterapi-io-key: "${X_TWITTERAPI_IO_KEY:}"
   twitterapi-io-base-url: ${X_TWITTERAPI_IO_BASE_URL:https://api.twitterapi.io}
+  # 付费兜底总开关：关闭时忽略上方 Key，只用免费源；免费源失败则保留已入库数据并降级
+  twitterapi-io-paid-enabled: ${X_TWITTERAPI_IO_PAID_ENABLED:false}
 
-  # 公开资料、时间窗搜索与推文指标优先使用免 Key 的 FxTwitter；不支持或失败时沿用付费接口与预算限制
+  # 公开资料、时间窗搜索与推文指标使用免 Key 的 FxTwitter；仅在开启付费兜底时，不支持或失败才改用付费接口与预算限制
   fxtwitter-enabled: ${X_FXTWITTER_ENABLED:true}
   fxtwitter-base-url: ${X_FXTWITTER_BASE_URL:https://api.fxtwitter.com/2}
+  # 帖子缺失免费二次核验：通过 X 官方 Syndication 接口确认删帖 Tombstone，避免无意义付费核验
+  syndication-enabled: ${X_SYNDICATION_ENABLED:true}
+  syndication-base-url: ${X_SYNDICATION_BASE_URL:https://cdn.syndication.twimg.com}
 
   # X OAuth 2.0 (PKCE) 登录授权配置（在 developer.x.com 创建应用，Callback URI 填 http://域名/api/auth/x/callback）
   oauth-client-id: "${X_OAUTH_CLIENT_ID:}"

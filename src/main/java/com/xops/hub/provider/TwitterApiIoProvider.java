@@ -1316,16 +1316,18 @@ public class TwitterApiIoProvider {
                     }
                     String fgUrl = baseUrl + "/twitter/user/followings?userName=" + encodedUser + "&pageSize=200";
                     String frUrl = baseUrl + "/twitter/user/followers?userName=" + encodedUser + "&pageSize=200";
-                    int fgMaxPages = pacer.freeTierSlowMode ? 1 : Math.max(1, properties.getMaxFollowingPages());
-                    int frMaxPages = pacer.freeTierSlowMode ? 1 : Math.max(1, properties.getMaxFollowerPages());
+                    boolean freeFg = useFreeSource(fgUrl);
+                    boolean freeFr = useFreeSource(frUrl);
+                    int fgMaxPages = graphMaxPages(fgUrl, properties.getMaxFollowingPages(), pacer);
+                    int frMaxPages = graphMaxPages(frUrl, properties.getMaxFollowerPages(), pacer);
                     int fgNeededPages = Math.min(fgMaxPages, Math.max(1, (freshProfile.followingCount() + 199) / 200));
                     int frNeededPages = Math.min(frMaxPages, Math.max(1, (freshProfile.followersCount() + 199) / 200));
-                    boolean canFetchFg = !apiKey.isBlank() && (freshProfile.followingCount() <= 0
+                    boolean canFetchFg = freeFg || (!apiKey.isBlank() && (freshProfile.followingCount() <= 0
                             || !existing.hasGraph()
-                            || budgetGuard.canAffordRequests(fgUrl, "twitterapi_io_read", fgNeededPages));
-                    boolean canFetchFr = !apiKey.isBlank() && (freshProfile.followersCount() <= 0
+                            || budgetGuard.canAffordRequests(fgUrl, "twitterapi_io_read", fgNeededPages)));
+                    boolean canFetchFr = freeFr || (!apiKey.isBlank() && (freshProfile.followersCount() <= 0
                             || !existing.hasGraph()
-                            || budgetGuard.canAffordRequests(frUrl, "twitterapi_io_read", frNeededPages));
+                            || budgetGuard.canAffordRequests(frUrl, "twitterapi_io_read", frNeededPages)));
                     if ((reuseFg || !canFetchFg) && (reuseFr || !canFetchFr)) {
                         if (!existing.hasGraph() && (freshProfile.followingCount() > 0 || freshProfile.followersCount() > 0)) {
                             graphDegraded.set(true);
@@ -1415,19 +1417,22 @@ public class TwitterApiIoProvider {
                 CompletableFuture<StreamFill> inboundF = startInboundFillAsync(
                         baseUrl, searchRoots, encodedUser, self, profile.id(), inboundCoverage, targetCutoff, cutoff30, headTo, allowNativeHead, true,
                         apiKey, pacer, pageBudget, deadline, inboundDegraded);
-                CompletableFuture<PagedUserResult> followingsF = (!apiKey.isBlank() && profile.followingCount() > 0)
+                String fgUrl = baseUrl + "/twitter/user/followings?userName=" + encodedUser + "&pageSize=200";
+                String frUrl = baseUrl + "/twitter/user/followers?userName=" + encodedUser + "&pageSize=200";
+                boolean canFetchFg = !apiKey.isBlank() || useFreeSource(fgUrl);
+                boolean canFetchFr = !apiKey.isBlank() || useFreeSource(frUrl);
+                CompletableFuture<PagedUserResult> followingsF = (canFetchFg && profile.followingCount() > 0)
                         ? fetchPagedUsersAsync(
-                                baseUrl + "/twitter/user/followings?userName=" + encodedUser + "&pageSize=200",
-                                apiKey, pacer, pacer.freeTierSlowMode ? 1 : Math.max(1, properties.getMaxFollowingPages()),
+                                fgUrl, apiKey, pacer, graphMaxPages(fgUrl, properties.getMaxFollowingPages(), pacer),
                                 profile.followingCount(), "followings", deadline, graphDegraded)
-                        : CompletableFuture.completedFuture(apiKey.isBlank() && profile.followingCount() > 0
+                        : CompletableFuture.completedFuture(!canFetchFg && profile.followingCount() > 0
                                 ? new PagedUserResult(List.of(), Set.of(), true, true) : null);
-                CompletableFuture<PagedUserResult> followersF = (!apiKey.isBlank() && profile.followersCount() > 0)
+                CompletableFuture<PagedUserResult> followersF = (canFetchFr && profile.followersCount() > 0)
                         ? fetchFollowersAsync(
                                 baseUrl, encodedUser, profile.id(),
-                                apiKey, pacer, pacer.freeTierSlowMode ? 1 : Math.max(1, properties.getMaxFollowerPages()),
+                                apiKey, pacer, graphMaxPages(frUrl, properties.getMaxFollowerPages(), pacer),
                                 profile.followersCount(), deadline, graphDegraded)
-                        : CompletableFuture.completedFuture(apiKey.isBlank() && profile.followersCount() > 0
+                        : CompletableFuture.completedFuture(!canFetchFr && profile.followersCount() > 0
                                 ? new PagedUserResult(List.of(), Set.of(), true, true) : null);
 
                 AtomicBoolean detailsDegraded = new AtomicBoolean(false);
@@ -1438,7 +1443,9 @@ public class TwitterApiIoProvider {
                 parallelDailyMetrics = detailsF.join();
                 if (detailsDegraded.get()) degraded.set(true);
                 if (tweetsDegraded.get() || inboundDegraded.get() || (!lightweightDailyOnly
-                        && (graphDegraded.get() || (apiKey.isBlank() && (profile.followingCount() > 0 || profile.followersCount() > 0))))) {
+                        && (graphDegraded.get()
+                            || (!canFetchFg && profile.followingCount() > 0)
+                            || (!canFetchFr && profile.followersCount() > 0)))) {
                     degraded.set(true);
                 }
                 tweets = tweetsF.join();
@@ -1469,7 +1476,7 @@ public class TwitterApiIoProvider {
                     followers != null ? followers.orderById() : Map.of());
         }
 
-        if (!lightweightDailyOnly && graph != null && graph.followersTruncated() && !graph.followingsFailed()) {
+        if (!lightweightDailyOnly && !apiKey.isBlank() && graph != null && graph.followersTruncated() && !graph.followingsFailed()) {
             Map<String, Long> attemptedAt = new ConcurrentHashMap<>(existing != null ? existing.relationshipAttemptedAt() : Map.of());
             Set<String> followerIds = new HashSet<>();
             graph.followers().forEach(peer -> followerIds.add(peer.id()));
@@ -1631,7 +1638,7 @@ public class TwitterApiIoProvider {
         List<String> missingBlueIds = refreshBadges
                 ? collectUncachedBadgeUserIds(merged, nowSec, blueLimit, lightweightDailyOnly ? nowSec - 86400L : Long.MIN_VALUE, !fetchGraph)
                 : List.of();
-        if (!missingBlueIds.isEmpty() && !Instant.now().isAfter(deadline)) {
+        if (!apiKey.isBlank() && !missingBlueIds.isEmpty() && !Instant.now().isAfter(deadline)) {
             int blueChunkSize = (initialFetch && !pacer.freeTierSlowMode && missingBlueIds.size() > 25) ? 25 : missingBlueIds.size();
             List<CompletableFuture<JsonNode>> blueFutures = new ArrayList<>();
             for (int i = 0; i < missingBlueIds.size(); i += blueChunkSize) {
@@ -1732,7 +1739,12 @@ public class TwitterApiIoProvider {
             throw new XDataProviderException(409, "旧图谱缺少推友 ID，请在缓存间隔结束后刷新图谱，再继续核验关系");
         }
         String apiKey = properties.getTwitterapiIoKey();
-        if (apiKey == null || apiKey.isBlank()) throw new XDataProviderException(400, "服务端尚未配置 TwitterAPI.io API Key");
+        if (apiKey == null || apiKey.isBlank()) {
+            if (!properties.isTwitterapiIoPaidEnabled()) {
+                throw new XDataProviderException(400, "已停用付费接口，暂不支持逐个核验超出图谱范围的关注关系");
+            }
+            throw new XDataProviderException(400, "服务端尚未配置 TwitterAPI.io API Key");
+        }
         String baseUrl = trimTrailingSlash(properties.getTwitterapiIoBaseUrl());
         KeyPacer pacer = pacerFor(apiKey);
         Instant deadline = now.plusSeconds(isLocalMockBaseUrl() ? 60 : SNAPSHOT_SOFT_DEADLINE_SECONDS);
@@ -1759,6 +1771,9 @@ public class TwitterApiIoProvider {
             String baseUrl, String self, List<XUserSummary> peers,
             List<AccountStore.RelationshipEvidence> previousChecks, Map<String, Long> attemptedAt,
             String apiKey, KeyPacer pacer, Instant deadline, AtomicBoolean degraded) {
+        if (apiKey == null || apiKey.isBlank()) {
+            return List.of();
+        }
         Map<String, Long> lastChecked = new HashMap<>(attemptedAt);
         previousChecks.forEach(e -> lastChecked.merge(e.peerId(), e.checkedAt() * 1000, Math::max));
         Set<String> seenIds = new HashSet<>();
@@ -2636,8 +2651,21 @@ public class TwitterApiIoProvider {
                     || selfId == null || selfId.isBlank() || !Instant.now().isBefore(deadline)) {
                 return CompletableFuture.completedFuture(listed);
             }
+            if (apiKey == null || apiKey.isBlank()) {
+                return CompletableFuture.completedFuture(new PagedUserResult(
+                        listed.users(), listed.explicitFollowedByKeys(), true, false, listed.orderById()));
+            }
             return supplementFollowersAsync(baseUrl, selfId, listed, expectedTotal, apiKey, pacer, deadline, degraded);
         });
+    }
+
+    private int graphMaxPages(String url, int configuredPages, KeyPacer pacer) {
+        int base = Math.max(1, configuredPages);
+        if (useFreeSource(url)) {
+            // FxTwitter 返回约 50 人/页（付费接口为 200 人/页），按 4 倍页数对齐既有人数覆盖上限并受 deadline 约束。
+            return Math.min(40, base * 4);
+        }
+        return pacer.freeTierSlowMode ? 1 : base;
     }
 
     private CompletableFuture<PagedUserResult> supplementFollowersAsync(
@@ -2746,23 +2774,25 @@ public class TwitterApiIoProvider {
                         Set<String> disputed = rejectConflictingMetrics(free, metricStore);
                         List<String> missing = jsonIds(free, "__incomplete_ids");
                         if (missing.isEmpty()) return CompletableFuture.completedFuture(free);
-                        if (pureFree || !Instant.now().isBefore(deadline)) {
-                            degraded.set(true);
-                            return CompletableFuture.completedFuture(free);
+                        Set<String> attempted = new HashSet<>(jsonIds(free, "__attempted_ids"));
+                        List<String> syndicationCandidates = missing.stream()
+                                .filter(id -> !disputed.contains(id) && attempted.contains(id))
+                                .toList();
+                        Instant syndicationDeadline = pureFree ? deadline : deadline.minusMillis(PAID_FALLBACK_RESERVE_MS);
+                        if (!syndicationCandidates.isEmpty() && useSyndicationVerifier()
+                                && Instant.now().isBefore(syndicationDeadline)) {
+                            return handleComposeCancellable(
+                                    fxTwitterClient.confirmDeletedViaSyndicationAsync(syndicationCandidates, syndicationDeadline),
+                                    (syndDeleted, syndError) -> {
+                                        JsonNode verified = (syndError == null && syndDeleted != null && !syndDeleted.isEmpty())
+                                                ? applySyndicationDeletions(free, syndDeleted, disputed)
+                                                : free;
+                                        return finishMissingMetricVerificationAsync(verified, disputed, pureFree, apiKey, pacer,
+                                                deadline, degraded, requestTimeoutMs, finishBeforeDeadline, requestStarted, read);
+                                    });
                         }
-                        String missingUrl = trimTrailingSlash(properties.getTwitterapiIoBaseUrl())
-                                + "/twitter/tweets?tweet_ids="
-                                + URLEncoder.encode(String.join(",", missing), StandardCharsets.UTF_8);
-                        AtomicBoolean paidStarted = new AtomicBoolean(false);
-                        log.info("x_read_fallback refresh_id={} read_id={} source=fxtwitter target=twitterapi_io path=/twitter/tweets result=verify_missing count={}",
-                                read.refreshId(), read.readId(), missing.size());
-                        return handleComposeCancellable(getPaidJsonOnceBeforeAsync(missingUrl, apiKey, pacer, deadline, degraded,
-                                requestTimeoutMs, finishBeforeDeadline, paidStarted, read, null), (paid, paidError) -> {
-                                    if (paidError != null) degraded.set(true);
-                                    if (paidStarted.get() && requestStarted != null) requestStarted.set(true);
-                                    return CompletableFuture.completedFuture(
-                                            mergeFreeMetricResults(free, paid, missing, disputed, paidStarted.get(), degraded));
-                                });
+                        return finishMissingMetricVerificationAsync(free, disputed, pureFree, apiKey, pacer,
+                                deadline, degraded, requestTimeoutMs, finishBeforeDeadline, requestStarted, read);
                     });
         }
         if (isFreeOnlySearchBlockedByCircuit(url, apiKey)) {
@@ -2876,7 +2906,7 @@ public class TwitterApiIoProvider {
         }
         String url = baseEndpointUrl
                 + (cursor.isEmpty() ? "" : "&cursor=" + URLEncoder.encode(cursor, StandardCharsets.UTF_8));
-        return getJsonOptionalAsync(url, apiKey, pacer, partialDegraded).thenCompose(root -> {
+        return getJsonOptionalAsync(url, apiKey, pacer, partialDegraded, deadline, SearchReplyRoots.empty()).thenCompose(root -> {
             if (root.path("__degraded").asBoolean(false)) {
                 return CompletableFuture.completedFuture(new PagedUserResult(new ArrayList<>(all), new HashSet<>(explicitFollowedBy), true, true));
             }
@@ -2907,7 +2937,7 @@ public class TwitterApiIoProvider {
             if (nextCursor.isEmpty() || nextCursor.equals(cursor)) {
                 return CompletableFuture.completedFuture(new PagedUserResult(new ArrayList<>(all), new HashSet<>(explicitFollowedBy), !nextCursor.isEmpty(), false));
             }
-            if (pacer.freeTierSlowMode || page == maxPages - 1) {
+            if ((!useFreeSource(url) && pacer.freeTierSlowMode) || page == maxPages - 1) {
                 return CompletableFuture.completedFuture(new PagedUserResult(new ArrayList<>(all), new HashSet<>(explicitFollowedBy), true, false));
             }
             return stepPagedUsersAsync(
@@ -3209,6 +3239,53 @@ public class TwitterApiIoProvider {
         return disputed;
     }
 
+    private CompletableFuture<JsonNode> finishMissingMetricVerificationAsync(
+            JsonNode current, Set<String> disputed, boolean pureFree, String apiKey, KeyPacer pacer,
+            Instant deadline, AtomicBoolean degraded, long requestTimeoutMs, boolean finishBeforeDeadline,
+            AtomicBoolean requestStarted, ReadDiagnostic read) {
+        List<String> stillMissing = jsonIds(current, "__incomplete_ids");
+        if (stillMissing.isEmpty()) return CompletableFuture.completedFuture(current);
+        if (pureFree || !Instant.now().isBefore(deadline)) {
+            degraded.set(true);
+            return CompletableFuture.completedFuture(current);
+        }
+        String missingUrl = trimTrailingSlash(properties.getTwitterapiIoBaseUrl())
+                + "/twitter/tweets?tweet_ids="
+                + URLEncoder.encode(String.join(",", stillMissing), StandardCharsets.UTF_8);
+        AtomicBoolean paidStarted = new AtomicBoolean(false);
+        log.info("x_read_fallback refresh_id={} read_id={} source=fxtwitter target=twitterapi_io path=/twitter/tweets result=verify_missing count={}",
+                read.refreshId(), read.readId(), stillMissing.size());
+        return handleComposeCancellable(getPaidJsonOnceBeforeAsync(missingUrl, apiKey, pacer, deadline, degraded,
+                requestTimeoutMs, finishBeforeDeadline, paidStarted, read, null), (paid, paidError) -> {
+                    if (paidError != null) degraded.set(true);
+                    if (paidStarted.get() && requestStarted != null) requestStarted.set(true);
+                    return CompletableFuture.completedFuture(
+                            mergeFreeMetricResults(current, paid, stillMissing, disputed, paidStarted.get(), degraded));
+                });
+    }
+
+    private boolean useSyndicationVerifier() {
+        return properties.isSyndicationEnabled()
+                && properties.getSyndicationBaseUrl() != null && !properties.getSyndicationBaseUrl().isBlank()
+                && (!isLocalMockBaseUrl() || isLoopbackUrl(properties.getSyndicationBaseUrl()));
+    }
+
+    private JsonNode applySyndicationDeletions(JsonNode free, Set<String> syndicationDeleted, Set<String> disputed) {
+        var updated = ((com.fasterxml.jackson.databind.node.ObjectNode) free).deepCopy();
+        Set<String> confirmed = new LinkedHashSet<>(jsonIds(free, "__confirmed_deleted_ids"));
+        for (String id : syndicationDeleted) {
+            if (!disputed.contains(id)) confirmed.add(id);
+        }
+        Set<String> remaining = new LinkedHashSet<>(jsonIds(free, "__incomplete_ids"));
+        remaining.removeAll(confirmed);
+        updated.put("_source", "fxtwitter+syndication");
+        var confirmedNode = updated.putArray("__confirmed_deleted_ids");
+        confirmed.forEach(confirmedNode::add);
+        var incompleteNode = updated.putArray("__incomplete_ids");
+        remaining.forEach(incompleteNode::add);
+        return updated;
+    }
+
     private JsonNode mergeFreeMetricResults(JsonNode free, JsonNode paid, List<String> requested, Set<String> disputed,
             boolean paidStarted, AtomicBoolean degraded) {
         var merged = ((com.fasterxml.jackson.databind.node.ObjectNode) free).deepCopy();
@@ -3224,14 +3301,16 @@ public class TwitterApiIoProvider {
         merged.put("_source", "fxtwitter+twitterapi_io");
         var attempted = merged.putArray("__attempted_ids");
         attempts.forEach(attempted::add);
-        var confirmedDeleted = merged.putArray("__confirmed_deleted_ids");
-        // Only the original paid provider's successful batch can apply its existing absence policy.
+        Set<String> confirmed = new LinkedHashSet<>(jsonIds(free, "__confirmed_deleted_ids"));
+        // Only the original paid provider's successful batch (or prior Syndication tombstone) can confirm absence.
         // Free 404s, failed/unsent paid requests and malformed responses remain unconfirmed.
         if (paidBatchComplete) {
             // A conflicting live row is evidence of a disagreement, even when the paid list is empty.
-            for (String id : pending) if (!disputed.contains(id)) confirmedDeleted.add(id);
+            for (String id : pending) if (!disputed.contains(id)) confirmed.add(id);
             pending.retainAll(disputed);
         }
+        var confirmedDeleted = merged.putArray("__confirmed_deleted_ids");
+        confirmed.forEach(confirmedDeleted::add);
         var incomplete = merged.putArray("__incomplete_ids");
         pending.forEach(incomplete::add);
         if (!pending.isEmpty()) degraded.set(true);

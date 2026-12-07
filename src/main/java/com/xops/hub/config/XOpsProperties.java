@@ -11,9 +11,12 @@ public class XOpsProperties {
     private String defaultProvider = "TWITTERAPI_IO";
     private String twitterapiIoKey = "";
     private String twitterapiIoBaseUrl = "https://api.twitterapi.io";
+    private boolean twitterapiIoPaidEnabled = true;
     private Boolean splitInboundSearchQueries;
     private boolean fxtwitterEnabled = false;
     private String fxtwitterBaseUrl = "https://api.fxtwitter.com/2";
+    private boolean syndicationEnabled = false;
+    private String syndicationBaseUrl = "https://cdn.syndication.twimg.com";
     private String oauthClientId = "";
     private String oauthClientSecret = "";
     private String oauthRedirectUri = "";
@@ -69,8 +72,17 @@ public class XOpsProperties {
         this.defaultProvider = defaultProvider;
     }
 
+    /** 付费源停用时返回空 Key，所有读取统一走既有的纯免费路径。 */
     public String getTwitterapiIoKey() {
-        return twitterapiIoKey;
+        return twitterapiIoPaidEnabled ? twitterapiIoKey : "";
+    }
+
+    public boolean isTwitterapiIoPaidEnabled() {
+        return twitterapiIoPaidEnabled;
+    }
+
+    public void setTwitterapiIoPaidEnabled(boolean twitterapiIoPaidEnabled) {
+        this.twitterapiIoPaidEnabled = twitterapiIoPaidEnabled;
     }
 
     public void setTwitterapiIoKey(String twitterapiIoKey) {
@@ -107,6 +119,22 @@ public class XOpsProperties {
 
     public void setFxtwitterBaseUrl(String fxtwitterBaseUrl) {
         this.fxtwitterBaseUrl = fxtwitterBaseUrl;
+    }
+
+    public boolean isSyndicationEnabled() {
+        return syndicationEnabled;
+    }
+
+    public void setSyndicationEnabled(boolean syndicationEnabled) {
+        this.syndicationEnabled = syndicationEnabled;
+    }
+
+    public String getSyndicationBaseUrl() {
+        return syndicationBaseUrl;
+    }
+
+    public void setSyndicationBaseUrl(String syndicationBaseUrl) {
+        this.syndicationBaseUrl = syndicationBaseUrl;
     }
 
     public String getOauthClientId() {
@@ -431,7 +459,8 @@ public class XOpsProperties {
     }
 
     public boolean hasTwitterApiIoKey() {
-        return twitterapiIoKey != null && !twitterapiIoKey.isBlank();
+        String key = getTwitterapiIoKey();
+        return key != null && !key.isBlank();
     }
 
     public boolean hasOfficialBearerToken() {
