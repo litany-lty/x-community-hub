@@ -54,6 +54,8 @@ public final class FxTwitterClient {
     private final SharedApiExecutor executor;
     private final HttpClient httpClient;
     private final ConcurrentHashMap<String, CompletableFuture<Fetched>> inFlightGets = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> handleToUserId = new ConcurrentHashMap<>();
+    private volatile boolean preferCachedIdSelectorOnLoopback = false;
     private volatile long searchDisabledUntilEpochMs = 0L;
     private Object recoveryProbe;
     private int searchOutageStreak = 0;
@@ -71,6 +73,29 @@ public final class FxTwitterClient {
         this.executor = executor;
         this.httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
                 .followRedirects(HttpClient.Redirect.NEVER).build();
+    }
+
+    void rememberUserId(String handle, String userId) {
+        if (handle == null || userId == null) return;
+        String cleanHandle = handle.replaceFirst("^@+", "").trim();
+        String cleanId = userId.trim();
+        if (!HANDLE.matcher(cleanHandle).matches() || !USER_ID.matcher(cleanId).matches()) return;
+        if (handleToUserId.size() >= 4096) handleToUserId.clear();
+        handleToUserId.put(cleanHandle.toLowerCase(Locale.ROOT), cleanId);
+    }
+
+    void setPreferCachedIdSelectorOnLoopback(boolean enabled) {
+        this.preferCachedIdSelectorOnLoopback = enabled;
+    }
+
+    private String resolveGraphOrTimelineSelector(String selector) {
+        if (selector == null || selector.regionMatches(true, 0, "id:", 0, 3)) return selector;
+        String base = properties.getFxtwitterBaseUrl();
+        if (!preferCachedIdSelectorOnLoopback && base != null && isLoopbackBaseUrl(base.replaceAll("/+$", ""))) {
+            return selector;
+        }
+        String cachedId = handleToUserId.get(selector.toLowerCase(Locale.ROOT));
+        return cachedId != null ? "id:" + cachedId : selector;
     }
 
     public boolean supports(String paidUrl) {
@@ -98,6 +123,9 @@ public final class FxTwitterClient {
                         && (route.query().getOrDefault("cursor", "").isEmpty()
                             || route.query().get("cursor").startsWith(CURSOR_PREFIX));
                 case "/twitter/tweets" -> !tweetIds(route.query().get("tweet_ids")).isEmpty();
+                case "/twitter/tweet/replies" -> TWEET_ID.matcher(route.query().getOrDefault("tweetId", "")).matches()
+                        && (route.query().getOrDefault("cursor", "").isEmpty()
+                            || route.query().get("cursor").startsWith(CURSOR_PREFIX));
                 case "/twitter/article" -> TWEET_ID.matcher(route.query().getOrDefault("tweet_id", "")).matches();
                 default -> false;
             };
@@ -121,6 +149,7 @@ public final class FxTwitterClient {
                     ObjectNode user = user(fetched.body().path("user"));
                     boolean matches = matchesProfileSelector(fetched.body().path("user"), selector);
                     if (!matches) throw invalid("公开账号身份与请求不一致");
+                    rememberUserId(user.path("userName").asText(""), user.path("id").asText(""));
                     ObjectNode out = envelope();
                     out.set("data", user);
                     return out;
@@ -128,28 +157,30 @@ public final class FxTwitterClient {
             }
             case "/twitter/user/followings", "/twitter/user/followers" -> {
                 String selector = route.query().get("userName");
+                String effectiveSelector = resolveGraphOrTimelineSelector(selector);
                 String cursor = route.query().getOrDefault("cursor", "");
                 if (cursor.equals(CURSOR_PREFIX)) yield CompletableFuture.failedFuture(invalid("公开数据分页游标无效"));
                 String rawCursor = cursor.isEmpty() ? "" : cursor.substring(CURSOR_PREFIX.length());
                 boolean followings = "/twitter/user/followings".equals(route.path());
                 String direction = followings ? "following" : "followers";
                 String primaryKey = followings ? "followings" : "followers";
-                String path = "/profile/" + encode(selector) + "/" + direction + "?count=100"
+                String path = "/profile/" + encode(effectiveSelector) + "/" + direction + "?count=100"
                         + (rawCursor.isEmpty() ? "" : "&cursor=" + encode(rawCursor));
                 yield mapCancellable(request(path, deadline, requestStarted, null),
                         fetched -> graphPage(fetched, primaryKey, rawCursor));
             }
             case "/twitter/user/last_tweets" -> {
                 String selector = route.query().get("userName");
+                String effectiveSelector = resolveGraphOrTimelineSelector(selector);
                 boolean includeReplies = "true".equalsIgnoreCase(route.query().get("includeReplies"));
                 String cursor = route.query().getOrDefault("cursor", "");
                 if (cursor.equals(CURSOR_PREFIX)) yield CompletableFuture.failedFuture(invalid("公开数据分页游标无效"));
-                String path = "/profile/" + encode(selector) + "/statuses?count=20&groupthreads=false"
+                String path = "/profile/" + encode(effectiveSelector) + "/statuses?count=20&groupthreads=false"
                         + (includeReplies ? "&with_replies=true" : "")
                         + (cursor.isEmpty() ? "" : "&cursor=" + encode(cursor.substring(CURSOR_PREFIX.length())));
                 yield TwitterApiIoProvider.handleComposeCancellable(request(path, deadline, requestStarted, null), (fetched, error) -> {
                     if (error != null) return CompletableFuture.failedFuture(error);
-                    return statuses(fetched, selector, includeReplies, cursor, searchRoots, deadline);
+                    return statuses(fetched, effectiveSelector, includeReplies, cursor, searchRoots, deadline);
                 });
             }
             case "/twitter/user/mentions" -> {
@@ -176,6 +207,15 @@ public final class FxTwitterClient {
                 });
             }
             case "/twitter/tweets" -> metrics(tweetIds(route.query().get("tweet_ids")), deadline, requestStarted);
+            case "/twitter/tweet/replies" -> {
+                String id = route.query().get("tweetId");
+                String cursor = route.query().getOrDefault("cursor", "");
+                if (cursor.equals(CURSOR_PREFIX)) yield CompletableFuture.failedFuture(invalid("公开数据分页游标无效"));
+                String path = "/conversation/" + id + "?rankingMode=Recency"
+                        + (cursor.isEmpty() ? "" : "&cursor=" + encode(cursor.substring(CURSOR_PREFIX.length())));
+                yield mapCancellable(request(path, deadline, requestStarted, null),
+                        fetched -> conversationReplies(id, fetched, cursor, searchRoots));
+            }
             case "/twitter/article" -> {
                 String id = route.query().get("tweet_id");
                 yield mapCancellable(request("/status/" + id, deadline, requestStarted, null), fetched -> {
@@ -270,15 +310,18 @@ public final class FxTwitterClient {
                         if (searchUnavailable) {
                             tripSearchCircuit("HTTP " + code);
                         }
+                        boolean profilePath = !statusesPath && !graphPath && path.startsWith("/profile/");
                         int failureStatus = (code == 503) ? 503
-                                : (!statusesPath && !graphPath && path.startsWith("/profile/") && code == 404) ? 404
+                                : (profilePath && code == 404) ? 404
                                 : 502;
                         lastFailure = new XDataProviderException(failureStatus, "公开数据服务暂不可用（HTTP " + code + "）");
                         boolean transientStatuses404 = statusesPath && code == 404 && isTransientTimeline404(response.body());
                         boolean transientGraph404 = graphPath && code == 404 && isTransientTimeline404(response.body());
+                        boolean transientProfile404 = profilePath && code == 404
+                                && (!loopbackBase || isTransientTimeline404(response.body()));
                         boolean transientHttp = !searchUnavailable
                                 && (code == 429 || code == 500 || code == 502 || code == 503 || code == 504
-                                    || transientStatuses404 || transientGraph404);
+                                    || transientStatuses404 || transientGraph404 || transientProfile404);
                         if (transientHttp && attempt < MAX_INLINE_IDEMPOTENT_RETRIES
                                 && Duration.between(Instant.now(), deadline).toMillis() >= MIN_INLINE_RETRY_BUDGET_MS) {
                             continue;
@@ -477,6 +520,7 @@ public final class FxTwitterClient {
         }
         ObjectNode out = envelope();
         ArrayNode tweets = out.putArray("tweets");
+        ArrayNode contextTweets = mapper.createArrayNode();
         SearchReplyRoots.Page page = roots.new Page();
         List<Long> ownTimestamps = new ArrayList<>();
         for (JsonNode raw : rows) {
@@ -490,6 +534,7 @@ public final class FxTwitterClient {
                     try {
                         ObjectNode contextTweet = tweet(raw, null, fetched.observedAt());
                         page.add(SearchReplyRoots.Post.fromNormalized(contextTweet, raw.path("created_timestamp").asLong()));
+                        contextTweets.add(contextTweet);
                     } catch (XDataProviderException ignored) {
                         // Conversation context items from other authors are optional root hints.
                     }
@@ -516,7 +561,11 @@ public final class FxTwitterClient {
         }
         out.put("has_next_page", !bottom.isEmpty());
         out.put("next_cursor", bottom.isEmpty() ? "" : CURSOR_PREFIX + bottom);
+        if (!contextTweets.isEmpty()) {
+            out.set("__context_tweets", contextTweets);
+        }
         Set<String> missing = page.fill(tweets);
+        page.fill(contextTweets);
         if (missing.isEmpty()) return CompletableFuture.completedFuture(out);
         Set<String> fetchParents = new LinkedHashSet<>();
         for (String id : missing) {
@@ -528,6 +577,7 @@ public final class FxTwitterClient {
             }
         }
         missing = page.fill(tweets);
+        page.fill(contextTweets);
         if (missing.isEmpty() || fetchParents.isEmpty() || deadline == null) {
             return CompletableFuture.completedFuture(out);
         }
@@ -550,8 +600,84 @@ public final class FxTwitterClient {
         }
         return mapCancellable(CompletableFuture.allOf(lookups.toArray(CompletableFuture[]::new)), unused -> {
             page.fill(tweets);
+            page.fill(contextTweets);
             return out;
         });
+    }
+
+    private ObjectNode conversationReplies(String expectedId, Fetched fetched, String requestedCursor, SearchReplyRoots roots) {
+        JsonNode rows = fetched.body().get("replies");
+        if (rows == null || !rows.isArray()) {
+            throw invalid("公开对话回复结构不完整");
+        }
+        JsonNode focal = fetched.body().path("status");
+        if (focal.isObject() && validId(focal.get("id"), TWEET_ID) && !expectedId.equals(focal.path("id").asText())) {
+            throw invalid("公开对话焦点推文 ID 与请求不一致");
+        }
+        SearchReplyRoots.Page page = roots.new Page();
+        String rootConversationId = "";
+        if (fetched.body().path("thread").isArray()) {
+            for (JsonNode ancestor : fetched.body().path("thread")) {
+                if (ancestor == null || !ancestor.isObject() || !"status".equals(ancestor.path("type").asText())) continue;
+                try {
+                    ObjectNode normalizedAncestor = tweet(ancestor, null, fetched.observedAt());
+                    page.add(SearchReplyRoots.Post.fromNormalized(normalizedAncestor, ancestor.path("created_timestamp").asLong()));
+                    JsonNode rep = ancestor.path("replying_to");
+                    if (rootConversationId.isEmpty() && (rep.isNull() || rep.isMissingNode())) {
+                        rootConversationId = normalizedAncestor.path("id").asText("");
+                    }
+                } catch (XDataProviderException ignored) {
+                }
+            }
+        }
+        if (focal.isObject() && "status".equals(focal.path("type").asText())) {
+            try {
+                ObjectNode normalizedFocal = tweet(focal, expectedId, fetched.observedAt());
+                page.add(SearchReplyRoots.Post.fromNormalized(normalizedFocal, focal.path("created_timestamp").asLong()));
+                JsonNode rep = focal.path("replying_to");
+                if (rootConversationId.isEmpty() && (rep.isNull() || rep.isMissingNode())) {
+                    rootConversationId = expectedId;
+                }
+            } catch (XDataProviderException ignored) {
+            }
+        }
+        ObjectNode out = envelope();
+        ArrayNode tweets = out.putArray("tweets");
+        List<JsonNode> flatReplies = new ArrayList<>();
+        for (JsonNode entry : rows) {
+            if (entry == null) continue;
+            if (entry.isObject()) {
+                flatReplies.add(entry);
+            } else if (entry.isArray()) {
+                for (JsonNode sub : entry) {
+                    if (sub != null && sub.isObject()) flatReplies.add(sub);
+                }
+            }
+        }
+        Set<String> seenIds = new LinkedHashSet<>();
+        for (JsonNode raw : flatReplies) {
+            if (!"status".equals(raw.path("type").asText()) || raw.hasNonNull("reposted_by")) continue;
+            try {
+                ObjectNode normalized = tweet(raw, null, fetched.observedAt());
+                String id = normalized.path("id").asText("");
+                if (id.isEmpty() || !seenIds.add(id)) continue;
+                if (!rootConversationId.isEmpty() && normalized.path("conversationId").asText("").isEmpty()) {
+                    normalized.put("conversationId", rootConversationId);
+                }
+                page.add(SearchReplyRoots.Post.fromNormalized(normalized, raw.path("created_timestamp").asLong()));
+                tweets.add(normalized);
+            } catch (XDataProviderException ignored) {
+            }
+        }
+        page.fill(tweets);
+        JsonNode cursors = fetched.body().get("cursor");
+        String bottom = (cursors != null && cursors.isObject() && cursors.path("bottom").isTextual())
+                ? cursors.path("bottom").asText("") : "";
+        boolean hasNext = !bottom.isEmpty() && !bottom.isBlank() && !tweets.isEmpty()
+                && !(CURSOR_PREFIX + bottom).equals(requestedCursor);
+        out.put("has_next_page", hasNext);
+        out.put("next_cursor", hasNext ? CURSOR_PREFIX + bottom : "");
+        return out;
     }
 
     private static boolean matchesProfileSelector(JsonNode rawUser, String selector) {

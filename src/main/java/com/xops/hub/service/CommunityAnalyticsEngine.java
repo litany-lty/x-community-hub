@@ -209,6 +209,8 @@ public class CommunityAnalyticsEngine {
                 relByKey,
                 snapshot.followersTruncated(),
                 snapshot.followingsTruncated(),
+                snapshot.followersListExhausted(),
+                snapshot.followingsListExhausted(),
                 coverageComplete,
                 algo
         );
@@ -218,6 +220,8 @@ public class CommunityAnalyticsEngine {
                 periodLabel,
                 snapshot.followersTruncated(),
                 snapshot.followingsTruncated(),
+                snapshot.followersListExhausted(),
+                snapshot.followingsListExhausted(),
                 !coverageComplete,
                 observedInteractionPeers(windowTimeline, windowInbound),
                 quoteCountsByPeer(windowTimeline, windowInbound, selfKey)
@@ -750,6 +754,8 @@ public class CommunityAnalyticsEngine {
             Map<String, RelationshipEntry> relByKey,
             boolean followersTruncated,
             boolean followingsTruncated,
+            boolean followersListExhausted,
+            boolean followingsListExhausted,
             boolean activityCoverageComplete,
             XAlgorithmProfile algo
     ) {
@@ -1060,8 +1066,10 @@ public class CommunityAnalyticsEngine {
             }
 
             boolean relationshipVerified = rel != null && rel.relationshipVerified();
-            boolean followStateKnown = !normId(acc.user.id()).isEmpty() && (relationshipVerified || ((iFollow || !followingsTruncated)
-                    && (theyFollow || !followersTruncated)));
+            boolean followersListUsable = !followersTruncated || followersListExhausted;
+            boolean followingsListUsable = !followingsTruncated || followingsListExhausted;
+            boolean followStateKnown = !normId(acc.user.id()).isEmpty() && (relationshipVerified || ((iFollow || followingsListUsable)
+                    && (theyFollow || followersListUsable)));
             String followPrefix = !followStateKnown ? "关注关系待核实" : mutual
                     ? "互关好友"
                     : (iFollow
@@ -1283,10 +1291,14 @@ public class CommunityAnalyticsEngine {
             String periodLabel,
             boolean followersTruncated,
             boolean followingsTruncated,
+            boolean followersListExhausted,
+            boolean followingsListExhausted,
             boolean activityIncomplete,
             Set<String> observedInteractionPeers,
             Map<String, Integer> quoteCountsByPeer
     ) {
+        boolean followersListUsable = !followersTruncated || followersListExhausted;
+        boolean followingsListUsable = !followingsTruncated || followingsListExhausted;
         Map<String, PeerInteractionStat> statByKey = new HashMap<>();
         for (PeerInteractionStat stat : peerStats) {
             statByKey.put(peerIdentity(stat.peer().username(), stat.peer()), stat);
@@ -1326,7 +1338,7 @@ public class CommunityAnalyticsEngine {
             String url = "https://x.com/" + u.username();
 
             if (rel.iFollowThem() && !rel.theyFollowMe()) {
-                if (followersTruncated && !rel.relationshipVerified()) {
+                if (!followersListUsable && !rel.relationshipVerified()) {
                     unknownFollowBackCount++;
                     continue;
                 }
@@ -1371,7 +1383,7 @@ public class CommunityAnalyticsEngine {
                         myOut, theirIn, totalInter, category, label, rec, url, relationshipOrder, intimacyScore
                 ));
             } else if (!rel.iFollowThem() && rel.theyFollowMe()) {
-                if (followingsTruncated && !rel.relationshipVerified()) {
+                if (!followingsListUsable && !rel.relationshipVerified()) {
                     unknownFollowingCount++;
                     continue;
                 }
@@ -1430,13 +1442,17 @@ public class CommunityAnalyticsEngine {
                 ? round1(mutuals.size() * 100.0 / followingCount)
                 : 0.0;
 
-        boolean followBackRateComplete = !followingsTruncated && unknownFollowBackCount == 0;
+        boolean followBackRateComplete = followingsListUsable && unknownFollowBackCount == 0;
         String followBackRateLabel;
         if (followBackRateComplete) {
+            boolean freeExhaustedDrift = (followersTruncated && followersListExhausted)
+                    || (followingsTruncated && followingsListExhausted);
             followBackRateLabel = String.format("关注回关率 %.1f%%", followBackRate)
-                    + (followersTruncated ? "（关注对象关系已确认；粉丝名单未完整）" : "");
+                    + (freeExhaustedDrift
+                            ? "（可见名单已拉全，含少量已注销或受限账号计数差额）"
+                            : (followersTruncated ? "（关注对象关系已确认；粉丝名单未完整）" : ""));
         } else {
-            String scope = followingsTruncated ? "关注名单未完整，仅已采集的 " + followingCount + " 个关注对象" : "全部 " + followingCount + " 个关注对象";
+            String scope = !followingsListUsable ? "关注名单未完整，仅已采集的 " + followingCount + " 个关注对象" : "全部 " + followingCount + " 个关注对象";
             String range;
             if (followingCount == 0) {
                 range = "--";
@@ -1467,7 +1483,9 @@ public class CommunityAnalyticsEngine {
                 unknownFollowBackCount,
                 unknownFollowingCount,
                 followBackRateLabel,
-                followBackRateComplete
+                followBackRateComplete,
+                followersListExhausted,
+                followingsListExhausted
         );
     }
 
@@ -2775,8 +2793,8 @@ public class CommunityAnalyticsEngine {
                 int r = Math.max(0, p.peerRepliesToMe());
                 if (r > 0) {
                     boolean knownNonMutual = p.peer() != null && !normId(p.peer().id()).isEmpty() && followAudit != null
-                            && ((!p.iFollowThem() && !followAudit.followingsSampleTruncated())
-                                    || (!p.theyFollowMe() && !followAudit.followersSampleTruncated()));
+                            && ((!p.iFollowThem() && (!followAudit.followingsSampleTruncated() || followAudit.followingsListExhausted()))
+                                    || (!p.theyFollowMe() && (!followAudit.followersSampleTruncated() || followAudit.followersListExhausted())));
                     if (!p.followStateKnown() && !knownNonMutual) {
                         unknownRelationComments += r;
                         continue;

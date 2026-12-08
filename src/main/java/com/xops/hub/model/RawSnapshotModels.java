@@ -237,7 +237,9 @@ public final class RawSnapshotModels {
             boolean mentionsExhausted,
             boolean followingsTruncated,
             boolean followingsRequestFailed,
-            boolean followersRequestFailed
+            boolean followersRequestFailed,
+            boolean followersListExhausted,
+            boolean followingsListExhausted
     ) {
         @JsonCreator
         public RawAccountSnapshot {
@@ -250,11 +252,24 @@ public final class RawSnapshotModels {
                 List<InboundInteraction> inboundInteractions, List<RelationshipEntry> relationships,
                 boolean followersTruncated, boolean degradedPartial, int coveredWindowDays,
                 Instant timelineTailTime, String timelineNextCursor, boolean timelineExhausted,
+                Instant mentionsTailTime, String mentionsNextCursor, boolean mentionsExhausted, boolean followingsTruncated,
+                boolean followingsRequestFailed, boolean followersRequestFailed) {
+            this(resolvedProvider, liveData, bannerNotice, fetchedAt, profile, timeline, inboundInteractions,
+                    relationships, followersTruncated, degradedPartial, coveredWindowDays, timelineTailTime,
+                    timelineNextCursor, timelineExhausted, mentionsTailTime, mentionsNextCursor, mentionsExhausted,
+                    followingsTruncated, followingsRequestFailed, followersRequestFailed, false, false);
+        }
+
+        public RawAccountSnapshot(ProviderMode resolvedProvider, boolean liveData, String bannerNotice,
+                Instant fetchedAt, XUserSummary profile, List<RawTweet> timeline,
+                List<InboundInteraction> inboundInteractions, List<RelationshipEntry> relationships,
+                boolean followersTruncated, boolean degradedPartial, int coveredWindowDays,
+                Instant timelineTailTime, String timelineNextCursor, boolean timelineExhausted,
                 Instant mentionsTailTime, String mentionsNextCursor, boolean mentionsExhausted, boolean followingsTruncated) {
             this(resolvedProvider, liveData, bannerNotice, fetchedAt, profile, timeline, inboundInteractions,
                     relationships, followersTruncated, degradedPartial, coveredWindowDays, timelineTailTime,
                     timelineNextCursor, timelineExhausted, mentionsTailTime, mentionsNextCursor, mentionsExhausted,
-                    followingsTruncated, false, false);
+                    followingsTruncated, false, false, false, false);
         }
 
         public RawAccountSnapshot(ProviderMode resolvedProvider, boolean liveData, String bannerNotice,

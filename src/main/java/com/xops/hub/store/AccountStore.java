@@ -197,8 +197,23 @@ public final class AccountStore {
             @JsonProperty("fo") Map<String, Integer> followingOrderById,
             @JsonProperty("fro") Map<String, Integer> followerOrderById,
             @JsonProperty("cp") int coverageProofVersion,
-            @JsonProperty("dc") long reportCompletedAt
+            @JsonProperty("dc") long reportCompletedAt,
+            @JsonProperty("fe") boolean followersListExhausted,
+            @JsonProperty("ge") boolean followingsListExhausted
     ) {
+        public StoredAccount(int version, XUserSummary profile, long syncedAt, Map<String, StoredUser> users,
+                List<StoredTweet> tweets, List<StoredInbound> inbound, List<long[]> tweetCoverage, List<long[]> inboundCoverage,
+                List<String> followings, List<String> followers, List<String> explicitFollowedBy, long graphFetchedAt,
+                boolean followersTruncated, boolean followingsTruncated, boolean graphRefreshFailed,
+                List<RelationshipEvidence> relationshipEvidence, Map<String, Long> relationshipAttemptedAt,
+                long dailyRefreshStartedAt, long dailyRefreshedAt, Map<String, Integer> followingOrderById,
+                Map<String, Integer> followerOrderById, int coverageProofVersion, long reportCompletedAt) {
+            this(version, profile, syncedAt, users, tweets, inbound, tweetCoverage, inboundCoverage, followings, followers,
+                    explicitFollowedBy, graphFetchedAt, followersTruncated, followingsTruncated, graphRefreshFailed,
+                    relationshipEvidence, relationshipAttemptedAt, dailyRefreshStartedAt, dailyRefreshedAt,
+                    followingOrderById, followerOrderById, coverageProofVersion, reportCompletedAt, false, false);
+        }
+
         public StoredAccount(int version, XUserSummary profile, long syncedAt, Map<String, StoredUser> users,
                 List<StoredTweet> tweets, List<StoredInbound> inbound, List<long[]> tweetCoverage, List<long[]> inboundCoverage,
                 List<String> followings, List<String> followers, List<String> explicitFollowedBy, long graphFetchedAt,
@@ -288,6 +303,8 @@ public final class AccountStore {
             followerOrderById = followerOrderById != null ? Map.copyOf(followerOrderById) : Map.of();
             followersTruncated = followersTruncated || (profile != null && profile.followersCount() != followers.size());
             followingsTruncated = followingsTruncated || (profile != null && profile.followingCount() != followings.size());
+            followersListExhausted = followersListExhausted && !graphRefreshFailed;
+            followingsListExhausted = followingsListExhausted && !graphRefreshFailed;
         }
 
         @JsonIgnore
@@ -480,20 +497,30 @@ public final class AccountStore {
         boolean followersTruncated = b.followersTruncated();
         boolean followingsTruncated = b.followingsTruncated();
         boolean graphRefreshFailed = b.graphRefreshFailed();
+        boolean followersListExhausted = b.followersListExhausted();
+        boolean followingsListExhausted = b.followingsListExhausted();
         if (graph != null) {
             graphRefreshFailed = graph.followingsFailed() || graph.followersFailed();
-            if (graph.followingsFailed()) followingsTruncated = true;
-            if (graph.followersFailed()) followersTruncated = true;
+            if (graph.followingsFailed()) {
+                followingsTruncated = true;
+                followingsListExhausted = false;
+            }
+            if (graph.followersFailed()) {
+                followersTruncated = true;
+                followersListExhausted = false;
+            }
             if (!graph.followingsFailed()) {
                 followings = new ArrayList<>();
                 followingOrderById = graph.followingOrderById();
                 followingsTruncated = graph.followingsTruncated();
+                followingsListExhausted = graph.followingsListExhausted();
                 Set<String> retainedFollowers = graph.followersFailed() ? new HashSet<>(followers) : Set.of();
                 for (XUserSummary u : graph.followings()) {
                     String handle = key(u.username());
                     if (retainedFollowers.contains(handle) && conflictingUserId(users.get(handle), u)) {
                         // The cached follower and the current following cannot share this handle's identity.
                         followingsTruncated = true;
+                        followingsListExhausted = false;
                         continue;
                     }
                     putUser(users, u, syncEpoch);
@@ -505,12 +532,14 @@ public final class AccountStore {
                 followers = new ArrayList<>();
                 followerOrderById = graph.followerOrderById();
                 followersTruncated = graph.followersTruncated();
+                followersListExhausted = graph.followersListExhausted();
                 Set<String> followingHandles = new HashSet<>(followings);
                 for (XUserSummary u : graph.followers()) {
                     String handle = key(u.username());
                     if (followingHandles.contains(handle) && conflictingUserId(users.get(handle), u)) {
                         // 同名异 ID 不是互关；保留当前关注对象的身份，并显式保留粉丝图谱缺口。
                         followersTruncated = true;
+                        followersListExhausted = false;
                         continue;
                     }
                     putUser(users, u, syncEpoch);
@@ -565,7 +594,8 @@ public final class AccountStore {
                 keptAttempted,
                 b.dailyRefreshStartedAt(), b.dailyRefreshedAt(), followingOrderById, followerOrderById,
                 b.profile() == null || (b.tweetCoverage().isEmpty() && b.inboundCoverage().isEmpty())
-                        ? VERIFIED_COVERAGE_VERSION : b.coverageProofVersion(), b.reportCompletedAt()
+                        ? VERIFIED_COVERAGE_VERSION : b.coverageProofVersion(), b.reportCompletedAt(),
+                followersListExhausted, followingsListExhausted
         );
     }
 
@@ -689,7 +719,9 @@ public final class AccountStore {
                 graphOwner.followerOrderById(), latestProven || sliceProven ? VERIFIED_COVERAGE_VERSION : 0,
                 latest.dailyRefreshedAt() == sliceResult.dailyRefreshedAt()
                         ? Math.max(latest.reportCompletedAt(), sliceResult.reportCompletedAt())
-                        : latest.dailyRefreshedAt() > sliceResult.dailyRefreshedAt() ? latest.reportCompletedAt() : sliceResult.reportCompletedAt()
+                        : latest.dailyRefreshedAt() > sliceResult.dailyRefreshedAt() ? latest.reportCompletedAt() : sliceResult.reportCompletedAt(),
+                graphOwner.followersListExhausted(),
+                graphOwner.followingsListExhausted()
         );
         return pruneToRollingWindow(combined, Instant.ofEpochSecond(syncedAt), retainHistory);
     }
@@ -778,7 +810,8 @@ public final class AccountStore {
                 s.graphRefreshFailed(),
                 keptEvidence,
                 keptAttempted,
-                s.dailyRefreshStartedAt(), s.dailyRefreshedAt(), s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), s.reportCompletedAt()
+                s.dailyRefreshStartedAt(), s.dailyRefreshedAt(), s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), s.reportCompletedAt(),
+                s.followersListExhausted(), s.followingsListExhausted()
         );
     }
 
@@ -792,7 +825,8 @@ public final class AccountStore {
                         t.metricsTimeObserved(), t.targetId(), metricTimes(t, s.syncedAt()))).toList();
         return new StoredAccount(s.version(), s.profile(), s.syncedAt(), s.users(), tweets, s.inbound(),
                 s.tweetCoverage(), s.inboundCoverage(), s.followings(), s.followers(), s.explicitFollowedBy(),
-                s.graphFetchedAt(), s.followersTruncated(), s.followingsTruncated(), s.graphRefreshFailed(), s.relationshipEvidence(), s.relationshipAttemptedAt(), s.dailyRefreshStartedAt(), s.dailyRefreshedAt(), s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), s.reportCompletedAt());
+                s.graphFetchedAt(), s.followersTruncated(), s.followingsTruncated(), s.graphRefreshFailed(), s.relationshipEvidence(), s.relationshipAttemptedAt(), s.dailyRefreshStartedAt(), s.dailyRefreshedAt(), s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), s.reportCompletedAt(),
+                s.followersListExhausted(), s.followingsListExhausted());
     }
 
     /** 剔除上游已确认删除/不可见的推文记录，避免已删推文持续污染 24h 计数并阻塞完整刷新标记。 */
@@ -818,21 +852,24 @@ public final class AccountStore {
         return new StoredAccount(s.version(), s.profile(), s.syncedAt(), users, new ArrayList<>(keptTweets), s.inbound(),
                 s.tweetCoverage(), s.inboundCoverage(), s.followings(), s.followers(), s.explicitFollowedBy(),
                 s.graphFetchedAt(), s.followersTruncated(), s.followingsTruncated(), s.graphRefreshFailed(),
-                s.relationshipEvidence(), s.relationshipAttemptedAt(), s.dailyRefreshStartedAt(), s.dailyRefreshedAt(), s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), s.reportCompletedAt());
+                s.relationshipEvidence(), s.relationshipAttemptedAt(), s.dailyRefreshStartedAt(), s.dailyRefreshedAt(), s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), s.reportCompletedAt(),
+                s.followersListExhausted(), s.followingsListExhausted());
     }
 
     /** 整次同步失败时，保留历史数据，但逐人核验不能继续作为本轮确认结果。 */
     public static StoredAccount withoutRelationshipEvidence(StoredAccount s) {
         return new StoredAccount(s.version(), s.profile(), s.syncedAt(), s.users(), s.tweets(), s.inbound(),
                 s.tweetCoverage(), s.inboundCoverage(), s.followings(), s.followers(), s.explicitFollowedBy(),
-                s.graphFetchedAt(), s.followersTruncated(), s.followingsTruncated(), s.graphRefreshFailed(), List.of(), s.relationshipAttemptedAt(), s.dailyRefreshStartedAt(), s.dailyRefreshedAt(), s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), s.reportCompletedAt());
+                s.graphFetchedAt(), s.followersTruncated(), s.followingsTruncated(), s.graphRefreshFailed(), List.of(), s.relationshipAttemptedAt(), s.dailyRefreshStartedAt(), s.dailyRefreshedAt(), s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), s.reportCompletedAt(),
+                s.followersListExhausted(), s.followingsListExhausted());
     }
 
     public static StoredAccount withRelationshipEvidence(StoredAccount s, List<RelationshipEvidence> evidence,
             Map<String, Long> attemptedAt) {
         return new StoredAccount(s.version(), s.profile(), s.syncedAt(), s.users(), s.tweets(), s.inbound(),
                 s.tweetCoverage(), s.inboundCoverage(), s.followings(), s.followers(), s.explicitFollowedBy(),
-                s.graphFetchedAt(), s.followersTruncated(), s.followingsTruncated(), s.graphRefreshFailed(), evidence, attemptedAt, s.dailyRefreshStartedAt(), s.dailyRefreshedAt(), s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), s.reportCompletedAt());
+                s.graphFetchedAt(), s.followersTruncated(), s.followingsTruncated(), s.graphRefreshFailed(), evidence, attemptedAt, s.dailyRefreshStartedAt(), s.dailyRefreshedAt(), s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), s.reportCompletedAt(),
+                s.followersListExhausted(), s.followingsListExhausted());
     }
 
     /** The completed timestamp advances only after both daily streams and their metric refresh finish. */
@@ -844,7 +881,8 @@ public final class AccountStore {
         return new StoredAccount(s.version(), s.profile(), s.syncedAt(), s.users(), s.tweets(), s.inbound(),
                 s.tweetCoverage(), s.inboundCoverage(), s.followings(), s.followers(), s.explicitFollowedBy(),
                 s.graphFetchedAt(), s.followersTruncated(), s.followingsTruncated(), s.graphRefreshFailed(),
-                s.relationshipEvidence(), s.relationshipAttemptedAt(), startedAt, completedAt, s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), finishedAt);
+                s.relationshipEvidence(), s.relationshipAttemptedAt(), startedAt, completedAt, s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), finishedAt,
+                s.followersListExhausted(), s.followingsListExhausted());
     }
 
     /** Keep observed rows while replacing coverage claims whose source cannot be proven. */
@@ -861,7 +899,8 @@ public final class AccountStore {
         return new StoredAccount(s.version(), s.profile(), s.syncedAt(), s.users(), s.tweets(), s.inbound(),
                 tweets, inbound, s.followings(), s.followers(), s.explicitFollowedBy(),
                 s.graphFetchedAt(), s.followersTruncated(), s.followingsTruncated(), s.graphRefreshFailed(),
-                s.relationshipEvidence(), s.relationshipAttemptedAt(), s.dailyRefreshStartedAt(), s.dailyRefreshedAt(), s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), s.reportCompletedAt());
+                s.relationshipEvidence(), s.relationshipAttemptedAt(), s.dailyRefreshStartedAt(), s.dailyRefreshedAt(), s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), s.reportCompletedAt(),
+                s.followersListExhausted(), s.followingsListExhausted());
     }
 
     public record GraphUpdate(
@@ -875,13 +914,24 @@ public final class AccountStore {
             List<RelationshipEvidence> relationshipEvidence,
             Map<String, Long> relationshipAttemptedAt,
             Map<String, Integer> followingOrderById,
-            Map<String, Integer> followerOrderById
+            Map<String, Integer> followerOrderById,
+            boolean followersListExhausted,
+            boolean followingsListExhausted
     ) {
         public GraphUpdate {
             relationshipEvidence = relationshipEvidence != null ? List.copyOf(relationshipEvidence) : List.of();
             relationshipAttemptedAt = relationshipAttemptedAt != null ? Map.copyOf(relationshipAttemptedAt) : Map.of();
             followingOrderById = followingOrderById != null ? Map.copyOf(followingOrderById) : Map.of();
             followerOrderById = followerOrderById != null ? Map.copyOf(followerOrderById) : Map.of();
+        }
+        public GraphUpdate(List<XUserSummary> followings, List<XUserSummary> followers,
+                Set<String> explicitFollowedBy, boolean followersTruncated, boolean followingsTruncated,
+                boolean followingsFailed, boolean followersFailed, List<RelationshipEvidence> relationshipEvidence,
+                Map<String, Long> relationshipAttemptedAt, Map<String, Integer> followingOrderById,
+                Map<String, Integer> followerOrderById) {
+            this(followings, followers, explicitFollowedBy, followersTruncated, followingsTruncated,
+                    followingsFailed, followersFailed, relationshipEvidence, relationshipAttemptedAt,
+                    followingOrderById, followerOrderById, false, false);
         }
         public GraphUpdate(List<XUserSummary> followings, List<XUserSummary> followers,
                 Set<String> explicitFollowedBy, boolean followersTruncated, boolean followingsTruncated,
@@ -991,7 +1041,8 @@ public final class AccountStore {
                 degraded,
                 coveredWindowDays,
                 tFrom, "", tEx,
-                iFrom, "", iEx, s.followingsTruncated()
+                iFrom, "", iEx, s.followingsTruncated(),
+                false, false, s.followersListExhausted(), s.followingsListExhausted()
         );
     }
 
@@ -1356,7 +1407,8 @@ public final class AccountStore {
         return new StoredAccount(s.version(), s.profile(), s.syncedAt(), users, s.tweets(), s.inbound(),
                 s.tweetCoverage(), s.inboundCoverage(), s.followings(), s.followers(), s.explicitFollowedBy(),
                 s.graphFetchedAt(), s.followersTruncated(), s.followingsTruncated(), s.graphRefreshFailed(),
-                s.relationshipEvidence(), s.relationshipAttemptedAt(), s.dailyRefreshStartedAt(), s.dailyRefreshedAt(), s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), s.reportCompletedAt());
+                s.relationshipEvidence(), s.relationshipAttemptedAt(), s.dailyRefreshStartedAt(), s.dailyRefreshedAt(), s.followingOrderById(), s.followerOrderById(), s.coverageProofVersion(), s.reportCompletedAt(),
+                s.followersListExhausted(), s.followingsListExhausted());
     }
 
     private static int richness(StoredUser u) {

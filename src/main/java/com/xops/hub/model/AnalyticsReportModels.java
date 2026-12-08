@@ -200,8 +200,27 @@ public final class AnalyticsReportModels {
             int unknownFollowBackCount,
             int unknownFollowingCount,
             String followBackRateLabel,
-            boolean followBackRateComplete
+            boolean followBackRateComplete,
+            boolean followersListExhausted,
+            boolean followingsListExhausted
     ) {
+        public FollowAuditOverview(
+                int followingSampleCount, int followersSampleCount, boolean followersSampleTruncated,
+                int mutualCount, int notFollowingBackCount, int fansNotFollowedBackCount,
+                int suggestedUnfollowCount, int bigAccountUnreciprocatedCount, double followBackRatePct,
+                List<FollowAuditItem> notFollowingBackList, List<FollowAuditItem> fansNotFollowedBackList,
+                List<FollowAuditItem> mutualList, boolean followingsSampleTruncated,
+                int unknownFollowBackCount, int unknownFollowingCount, String followBackRateLabel,
+                boolean followBackRateComplete
+        ) {
+            this(followingSampleCount, followersSampleCount, followersSampleTruncated, mutualCount,
+                    notFollowingBackCount, fansNotFollowedBackCount, suggestedUnfollowCount,
+                    bigAccountUnreciprocatedCount, followBackRatePct, notFollowingBackList,
+                    fansNotFollowedBackList, mutualList, followingsSampleTruncated,
+                    unknownFollowBackCount, unknownFollowingCount, followBackRateLabel, followBackRateComplete,
+                    false, false);
+        }
+
         public FollowAuditOverview(
                 int followingSampleCount, int followersSampleCount, boolean followersSampleTruncated,
                 int mutualCount, int notFollowingBackCount, int fansNotFollowedBackCount,
@@ -618,8 +637,20 @@ public final class AnalyticsReportModels {
             Instant snapshotAt, Instant cycleStartedAt, Instant lastCompletedAt,
             boolean timelineCovered, boolean inboundCovered, int recentPosts, int recentInbound, int pendingMetricPosts,
             int unattemptedMetricPosts, boolean canContinue, boolean lastAttemptDegraded,
-            Instant timelineCoveredFrom, Instant inboundCoveredFrom, Instant latestMetricFetchedAt, Instant nextCheckAt
-    ) {}
+            Instant timelineCoveredFrom, Instant inboundCoveredFrom, Instant latestMetricFetchedAt, Instant nextCheckAt,
+            boolean inboundFreeSearchUnavailable
+    ) {
+        public DailyCacheStatus(
+                Instant snapshotAt, Instant cycleStartedAt, Instant lastCompletedAt,
+                boolean timelineCovered, boolean inboundCovered, int recentPosts, int recentInbound, int pendingMetricPosts,
+                int unattemptedMetricPosts, boolean canContinue, boolean lastAttemptDegraded,
+                Instant timelineCoveredFrom, Instant inboundCoveredFrom, Instant latestMetricFetchedAt, Instant nextCheckAt
+        ) {
+            this(snapshotAt, cycleStartedAt, lastCompletedAt, timelineCovered, inboundCovered, recentPosts, recentInbound,
+                    pendingMetricPosts, unattemptedMetricPosts, canContinue, lastAttemptDegraded,
+                    timelineCoveredFrom, inboundCoveredFrom, latestMetricFetchedAt, nextCheckAt, false);
+        }
+    }
 
     public record BackgroundRefreshStatus(
             String state,

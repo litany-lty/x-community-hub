@@ -997,4 +997,354 @@ class SelectiveFreeRoutingTest {
             syndServer.stop(0);
         }
     }
+
+    @Test
+    void freeExhaustedGraphUsesCachedUserIdAndExposesNonMutualsWithGhostDelta() throws Exception {
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+        AtomicInteger paidHits = new AtomicInteger();
+        java.util.List<String> requestedPaths = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        HttpServer paidServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        paidServer.createContext("/", ex -> {
+            paidHits.incrementAndGet();
+            ex.sendResponseHeaders(500, -1);
+            ex.close();
+        });
+        paidServer.start();
+
+        HttpServer freeServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        freeServer.createContext("/", ex -> {
+            String path = ex.getRequestURI().getPath();
+            requestedPaths.add(path);
+            ObjectNode body = MAPPER.createObjectNode().put("code", 200);
+            if (path.equals("/2/profile/alice")) {
+                body.set("user", freeUser("1001", "alice", 5, 3));
+            } else if (path.equals("/2/profile/id:1001/following")) {
+                body.putObject("cursor").put("bottom", "0|1");
+                ArrayNode rows = body.putArray("results");
+                rows.add(freeUser("2001", "mutual_peer", 50, 20));
+                rows.add(freeUser("2002", "not_back_peer", 30, 10));
+            } else if (path.equals("/2/profile/id:1001/followers")) {
+                body.putObject("cursor").put("bottom", "0|2");
+                ArrayNode rows = body.putArray("results");
+                rows.add(freeUser("2001", "mutual_peer", 50, 20));
+                rows.add(freeUser("3001", "fan_one", 12, 4));
+                rows.add(freeUser("3002", "fan_two", 8, 2));
+                rows.add(freeUser("3003", "fan_three", 5, 1));
+            } else if (path.equals("/2/profile/id:1001/statuses")) {
+                body.putObject("cursor").put("bottom", "");
+                body.putArray("results").add(freeStatus("9101", "1001", "alice", now.minusSeconds(60)));
+            } else if (path.equals("/2/search")) {
+                byte[] err = "{\"code\":503,\"message\":\"search unavailable\"}".getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().set("Content-Type", "application/json");
+                ex.sendResponseHeaders(503, err.length);
+                ex.getResponseBody().write(err);
+                ex.close();
+                return;
+            } else {
+                ex.sendResponseHeaders(404, -1);
+                ex.close();
+                return;
+            }
+            byte[] bytes = MAPPER.writeValueAsBytes(body);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, bytes.length);
+            ex.getResponseBody().write(bytes);
+            ex.close();
+        });
+        freeServer.start();
+
+        XOpsProperties props = new XOpsProperties();
+        props.setTwitterapiIoKey("valid-test-key");
+        props.setTwitterapiIoPaidEnabled(false);
+        props.setTwitterapiIoBaseUrl("http://127.0.0.1:" + paidServer.getAddress().getPort());
+        props.setFxtwitterEnabled(true);
+        props.setFxtwitterBaseUrl("http://127.0.0.1:" + freeServer.getAddress().getPort() + "/2");
+        props.setDiskCacheDir(temp.resolve("cache-free-id-graph").toString());
+
+        SharedApiExecutor pool = new SharedApiExecutor(props);
+        try {
+            TwitterApiIoProvider provider = new TwitterApiIoProvider(props, MAPPER, pool);
+            provider.enableLoopbackIdSelectorForTest();
+            var outcome = provider.syncStoreByHours("alice", null, 24, true, true, null, "1001");
+            var store = outcome.store();
+            assertThat(paidHits.get()).isZero();
+            assertThat(requestedPaths).contains(
+                    "/2/profile/id:1001/following",
+                    "/2/profile/id:1001/followers",
+                    "/2/profile/id:1001/statuses");
+            assertThat(store.graphRefreshFailed()).isFalse();
+            assertThat(store.followersListExhausted()).isTrue();
+            assertThat(store.followingsListExhausted()).isTrue();
+
+            var snapshot = TwitterApiIoProvider.snapshotOf(store, "", outcome.degraded());
+            var report = new com.xops.hub.service.CommunityAnalyticsEngine().analyze(
+                    snapshot, com.xops.hub.service.CommunityAnalyticsEngine.ReportPeriod.HOURS_24,
+                    true, java.time.ZoneId.of("Asia/Shanghai"), false, 300, now.plusSeconds(300));
+            var audit = report.followAudit();
+            assertThat(audit.notFollowingBackList()).extracting(i -> i.user().username()).containsExactly("not_back_peer");
+            assertThat(audit.fansNotFollowedBackList()).extracting(i -> i.user().username())
+                    .containsExactlyInAnyOrder("fan_one", "fan_two", "fan_three");
+            assertThat(audit.unknownFollowBackCount()).isZero();
+            assertThat(audit.unknownFollowingCount()).isZero();
+            assertThat(audit.followBackRateComplete()).isTrue();
+            assertThat(audit.followBackRateLabel()).contains("50.0%", "可见名单已拉全");
+        } finally {
+            pool.shutdown();
+            paidServer.stop(0);
+            freeServer.stop(0);
+        }
+    }
+
+    @Test
+    void freeNativeTimelineHealsInteriorCoverageGapAndRetriesTransientProfile404WhenSearchUnavailable() throws Exception {
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+        AtomicInteger paidHits = new AtomicInteger();
+        AtomicInteger profileCalls = new AtomicInteger();
+
+        HttpServer paidServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        paidServer.createContext("/", ex -> {
+            paidHits.incrementAndGet();
+            ex.sendResponseHeaders(500, -1);
+            ex.close();
+        });
+        paidServer.start();
+
+        HttpServer freeServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        freeServer.createContext("/", ex -> {
+            String path = ex.getRequestURI().getPath();
+            ObjectNode body = MAPPER.createObjectNode().put("code", 200);
+            if (path.equals("/2/profile/alice")) {
+                if (profileCalls.incrementAndGet() == 1) {
+                    byte[] err = "{\"code\":404,\"results\":[]}".getBytes(StandardCharsets.UTF_8);
+                    ex.getResponseHeaders().set("Content-Type", "application/json");
+                    ex.sendResponseHeaders(404, err.length);
+                    ex.getResponseBody().write(err);
+                    ex.close();
+                    return;
+                }
+                body.set("user", freeUser("1001", "alice", 0, 0));
+            } else if (path.equals("/2/profile/alice/statuses")) {
+                body.putObject("cursor").put("bottom", "");
+                ArrayNode rows = body.putArray("results");
+                rows.add(freeStatus("9203", "1001", "alice", now.minusSeconds(120)));
+                rows.add(freeStatus("9202", "1001", "alice", now.minusSeconds(5 * 3600 + 1800)));
+                rows.add(freeStatus("9201", "1001", "alice", now.minusSeconds(10 * 3600)));
+            } else if (path.equals("/2/search")) {
+                byte[] err = "{\"code\":503,\"message\":\"X/Twitter search is unavailable\"}".getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().set("Content-Type", "application/json");
+                ex.sendResponseHeaders(503, err.length);
+                ex.getResponseBody().write(err);
+                ex.close();
+                return;
+            } else {
+                ex.sendResponseHeaders(404, -1);
+                ex.close();
+                return;
+            }
+            byte[] bytes = MAPPER.writeValueAsBytes(body);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, bytes.length);
+            ex.getResponseBody().write(bytes);
+            ex.close();
+        });
+        freeServer.start();
+
+        XOpsProperties props = new XOpsProperties();
+        props.setTwitterapiIoKey("valid-test-key");
+        props.setTwitterapiIoPaidEnabled(false);
+        props.setTwitterapiIoBaseUrl("http://127.0.0.1:" + paidServer.getAddress().getPort());
+        props.setFxtwitterEnabled(true);
+        props.setFxtwitterBaseUrl("http://127.0.0.1:" + freeServer.getAddress().getPort() + "/2");
+        props.setDiskCacheDir(temp.resolve("cache-gap-heal").toString());
+
+        SharedApiExecutor pool = new SharedApiExecutor(props);
+        try {
+            TwitterApiIoProvider provider = new TwitterApiIoProvider(props, MAPPER, pool);
+            // Trip search circuit first so timeline fallback sees search unavailable
+            XUserSummary self = new XUserSummary("1001", "alice", "Alice", "", "", false, 0, 0, 10, "");
+            long tNow = now.getEpochSecond();
+            List<long[]> gappedTc = List.of(
+                    new long[]{tNow - 30 * 3600L, tNow - 6 * 3600L},
+                    new long[]{tNow - 5 * 3600L, tNow - 600L}
+            );
+            AccountStore.StoredAccount seeded = AccountStore.merge(
+                    null, self, now.minusSeconds(600), List.of(), List.of(), gappedTc, List.of(),
+                    new AccountStore.GraphUpdate(List.of(), List.of(), Set.of(), false, false, false, false));
+
+            // First sync trips search circuit (503) and heals the interior gap via /statuses on the next/same pass
+            var first = provider.syncStoreByHours("alice", seeded, 24, true, true, null, "1001");
+            assertThat(profileCalls.get()).isEqualTo(2);
+            var second = provider.syncStoreByHours("alice", first.store(), 24, false, true, null, "1001");
+            assertThat(paidHits.get()).isZero();
+            assertThat(AccountStore.missingRanges(second.store().tweetCoverage(),
+                    second.store().syncedAt() - 86_400L, second.store().syncedAt())).isEmpty();
+            assertThat(second.store().tweets()).extracting(AccountStore.StoredTweet::id).contains("9202", "9203");
+        } finally {
+            pool.shutdown();
+            paidServer.stop(0);
+            freeServer.stop(0);
+        }
+    }
+
+    @Test
+    void freeConversationFallbackRecoversInboundRepliesAndAvoidsFalseBudget429WhenSearchReturns503() throws Exception {
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+        String ownerId = AuthorIdentity.ARCHIVE_ACCOUNT_ID;
+        AtomicBoolean followersTransient503 = new AtomicBoolean(true);
+
+        HttpServer freeServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        freeServer.createContext("/", ex -> {
+            String path = ex.getRequestURI().getPath();
+            String rawQuery = ex.getRequestURI().getRawQuery();
+            ObjectNode body = MAPPER.createObjectNode().put("code", 200);
+            if (path.equals("/2/profile/elidlicom") || path.equals("/2/profile/id:" + ownerId)) {
+                body.set("user", freeUser(ownerId, "elidlicom", 2, 1));
+            } else if (path.equals("/2/profile/elidlicom/following") || path.equals("/2/profile/id:" + ownerId + "/following")) {
+                body.putObject("cursor").put("bottom", "");
+                body.putArray("results").add(freeUser("2001", "peer_a", 50, 20));
+            } else if (path.equals("/2/profile/elidlicom/followers") || path.equals("/2/profile/id:" + ownerId + "/followers")) {
+                if (followersTransient503.get()) {
+                    byte[] err = "{\"code\":503,\"message\":\"temporary upstream timeout\"}".getBytes(StandardCharsets.UTF_8);
+                    ex.getResponseHeaders().set("Content-Type", "application/json");
+                    ex.sendResponseHeaders(503, err.length);
+                    ex.getResponseBody().write(err);
+                    ex.close();
+                    return;
+                }
+                body.putObject("cursor").put("bottom", "");
+                ArrayNode rows = body.putArray("results");
+                rows.add(freeUser("2001", "peer_a", 50, 20));
+                rows.add(freeUser("2002", "peer_b", 30, 10));
+            } else if (path.equals("/2/profile/elidlicom/statuses") || path.equals("/2/profile/id:" + ownerId + "/statuses")) {
+                body.putObject("cursor").put("bottom", "");
+                ArrayNode rows = body.putArray("results");
+                // Root post by owner with 2 incoming replies
+                rows.add(freeStatus("9301", ownerId, "elidlicom", now.minusSeconds(1800)).put("replies", 2));
+                if (rawQuery != null && rawQuery.contains("with_replies=true")) {
+                    // Outbound comment by owner on peer_out's post 8800, which received 1 reply back
+                    rows.add(freeStatus("8800", "2003", "peer_out", now.minusSeconds(1500)).put("replies", 3));
+                    ObjectNode myOutReply = freeStatus("9304", ownerId, "elidlicom", now.minusSeconds(1200)).put("replies", 1);
+                    myOutReply.putObject("replying_to").put("screen_name", "peer_out").put("status", "8800");
+                    rows.add(myOutReply);
+                }
+            } else if (path.startsWith("/2/status/")) {
+                String sid = path.substring("/2/status/".length());
+                body.set("status", freeStatus(sid, ownerId, "elidlicom", now.minusSeconds(1800)).put("replies", 2));
+            } else if (path.equals("/2/thread/8800") || path.equals("/2/thread/9304")) {
+                ObjectNode root8800 = freeStatus("8800", "2003", "peer_out", now.minusSeconds(1500)).put("replies", 3);
+                root8800.putNull("replying_to");
+                body.set("status", root8800);
+                body.putArray("thread").add(root8800.deepCopy());
+            } else if (path.equals("/2/conversation/9301")) {
+                ObjectNode focal = freeStatus("9301", ownerId, "elidlicom", now.minusSeconds(1800)).put("replies", 2);
+                focal.putNull("replying_to");
+                body.set("status", focal);
+                body.putArray("thread").add(focal.deepCopy());
+                // Even if FxTwitter sets non-empty bottom cursor at end, page 2 is empty
+                if (rawQuery != null && rawQuery.contains("cursor=")) {
+                    body.putObject("cursor").put("bottom", "end-cursor-2");
+                    body.putArray("replies");
+                } else {
+                    body.putObject("cursor").put("bottom", "page-1-cursor");
+                    ArrayNode replies = body.putArray("replies");
+                    ObjectNode r1 = freeStatus("9401", "2001", "peer_a", now.minusSeconds(900)).put("replies", 1);
+                    r1.putObject("replying_to").put("screen_name", "elidlicom").put("status", "9301");
+                    replies.add(r1);
+                    ObjectNode mySub = freeStatus("9402", ownerId, "elidlicom", now.minusSeconds(800)).put("replies", 1);
+                    mySub.putObject("replying_to").put("screen_name", "peer_a").put("status", "9401");
+                    replies.add(mySub);
+                    ObjectNode r2 = freeStatus("9403", "2002", "peer_b", now.minusSeconds(700)).put("replies", 0);
+                    r2.putObject("replying_to").put("screen_name", "elidlicom").put("status", "9402");
+                    replies.add(r2);
+                }
+            } else if (path.equals("/2/conversation/9304")) {
+                ObjectNode root8800 = freeStatus("8800", "2003", "peer_out", now.minusSeconds(1500)).put("replies", 3);
+                root8800.putNull("replying_to");
+                ObjectNode myOutReply = freeStatus("9304", ownerId, "elidlicom", now.minusSeconds(1200)).put("replies", 1);
+                myOutReply.putObject("replying_to").put("screen_name", "peer_out").put("status", "8800");
+                body.set("status", myOutReply);
+                ArrayNode thread = body.putArray("thread");
+                thread.add(root8800);
+                thread.add(myOutReply.deepCopy());
+                body.putObject("cursor").put("bottom", "");
+                ArrayNode replies = body.putArray("replies");
+                ObjectNode backReply = freeStatus("9404", "2003", "peer_out", now.minusSeconds(600)).put("replies", 0);
+                backReply.putObject("replying_to").put("screen_name", "elidlicom").put("status", "9304");
+                replies.add(backReply);
+            } else if (path.equals("/2/search")) {
+                byte[] err = "{\"code\":503,\"message\":\"X/Twitter search is unavailable due to current API limitations.\"}"
+                        .getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().set("Content-Type", "application/json");
+                ex.sendResponseHeaders(503, err.length);
+                ex.getResponseBody().write(err);
+                ex.close();
+                return;
+            } else {
+                ex.sendResponseHeaders(404, -1);
+                ex.close();
+                return;
+            }
+            byte[] bytes = MAPPER.writeValueAsBytes(body);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, bytes.length);
+            ex.getResponseBody().write(bytes);
+            ex.close();
+        });
+        freeServer.start();
+
+        XOpsProperties props = new XOpsProperties();
+        props.setDefaultProvider("TWITTERAPI_IO");
+        props.setTwitterapiIoKey("configured-but-disabled-key");
+        props.setTwitterapiIoPaidEnabled(false);
+        props.setTwitterapiIoBaseUrl("https://api.twitterapi.io");
+        // Exhaust paid budget cap to verify pure-free retries never fail with false 429 BUDGET_REACHED_MESSAGE
+        props.setHourlyUpstreamApiBudget(0);
+        props.setFxtwitterEnabled(true);
+        props.setFxtwitterBaseUrl("http://127.0.0.1:" + freeServer.getAddress().getPort() + "/2");
+        props.setDiskCacheDir(temp.resolve("cache-conv-fallback").toString());
+
+        SharedApiExecutor pool = new SharedApiExecutor(props);
+        var clock = org.mockito.Mockito.mock(java.time.Clock.class);
+        var millis = new AtomicLong(System.currentTimeMillis());
+        org.mockito.Mockito.when(clock.millis()).thenAnswer(call -> millis.get());
+        PaidCapabilityGate gate = new PaidCapabilityGate(clock);
+        TwitterApiIoProvider provider = new TwitterApiIoProvider(props, MAPPER, pool);
+        CommunityHubService hub = new CommunityHubService(props, new DemoXDataProvider(), provider, null, MAPPER);
+        hub.setPaidCapabilityGate(gate);
+        try {
+            var firstBundle = hub.analyzeWorkspaceBundle(
+                    "elidlicom", com.xops.hub.service.CommunityAnalyticsEngine.ReportPeriod.HOURS_24,
+                    "TWITTERAPI_IO", false, "127.0.0.1", ownerId, false);
+            assertThat(firstBundle.hours24().interactions().totalInboundActions()).isEqualTo(2);
+            assertThat(firstBundle.hours24().interactions().peerStats())
+                    .extracting(p -> p.peer().username())
+                    .contains("peer_a", "peer_b", "peer_out");
+
+            // Now heal followers 503 and run scheduled free retry — must NOT hit 429 paid budget error and must heal graph
+            followersTransient503.set(false);
+            millis.addAndGet(PaidCapabilityGate.RETRY_INTERVAL_MS + 1);
+            gate.runDueRetries();
+            assertThat(gate.allRetrySnapshots().values())
+                    .allSatisfy(row -> assertThat(row.state()).isEqualTo(PaidCapabilityGate.RetryState.SUCCEEDED));
+
+            var refreshedBundle = hub.analyzeWorkspaceBundle(
+                    "elidlicom", com.xops.hub.service.CommunityAnalyticsEngine.ReportPeriod.HOURS_24,
+                    "TWITTERAPI_IO", false, "127.0.0.1", ownerId, false);
+            assertThat(refreshedBundle.hours24().bannerNotice()).doesNotContain("外部调用预算已达保护上限");
+            var inter = refreshedBundle.hours24().interactions();
+            assertThat(inter.totalInboundActions()).isEqualTo(2);
+            assertThat(inter.totalOutboundActions()).isEqualTo(1);
+            var peerB = inter.peerStats().stream().filter(p -> p.peer().username().equals("peer_b")).findFirst().orElseThrow();
+            assertThat(peerB.peerRepliesToMe()).isEqualTo(1);
+            assertThat(peerB.unrepliedInMyPostCount()).isEqualTo(1);
+            var peerOut = inter.peerStats().stream().filter(p -> p.peer().username().equals("peer_out")).findFirst().orElseThrow();
+            assertThat(peerOut.myRepliesToPeer()).isEqualTo(1);
+            assertThat(peerOut.peerInThreadRepliesOnTheirPost()).isEqualTo(1);
+        } finally {
+            hub.stopBackgroundRefreshes();
+            pool.shutdown();
+            freeServer.stop(0);
+        }
+    }
 }

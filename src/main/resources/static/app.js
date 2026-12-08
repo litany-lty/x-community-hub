@@ -2353,7 +2353,9 @@
                 : "指标最近采集时间未确认（近24h）",
             ...reportSyncTimes(status),
             `近24h推文${status.timelineCovered ? "时段已扫描" : "待补齐"}，已收录 ${status.recentPosts} 条`,
-            `收到的互动${status.inboundCovered ? "时段已扫描" : "待补齐"}，已收录 ${status.recentInbound} 条`,
+            status.inboundFreeSearchUnavailable && !status.inboundCovered
+                ? `主帖与评论回复已通过对话流同步（近24h已收录 ${status.recentInbound} 条；公开搜索 503 期间独立引用/提及暂缓）`
+                : `收到的互动${status.inboundCovered ? "时段已扫描" : "待补齐"}，已收录 ${status.recentInbound} 条`,
             status.unattemptedMetricPosts === undefined ? `待补指标 ${status.pendingMetricPosts} 帖`
                 : `可补指标 ${status.unattemptedMetricPosts} 帖 · 本轮暂不可得 ${Math.max(0, status.pendingMetricPosts - status.unattemptedMetricPosts)} 帖`
         ] : [report.fetchedAt ? `原报表终点 ${fmtTime(report.fetchedAt)}` : ""];
@@ -2380,7 +2382,7 @@
         const audit = report.followAudit || {};
         const card = report.innerCircle?.shareCard || {};
         const value = audit.followBackRatePct ?? card.followBackRatePct;
-        const sampled = Boolean(audit.followingsSampleTruncated);
+        const sampled = Boolean(audit.followingsSampleTruncated && !audit.followingsListExhausted);
         const count = Number(audit.followingSampleCount || 0);
         const unknown = Number(audit.unknownFollowBackCount || 0);
         const label = sampled ? "样本回关率" : "关注回关率";
@@ -2474,7 +2476,8 @@
         $("profileFollowingNum").textContent = fmtNum(p.followingCount);
         $("profileFollowersNum").textContent = fmtNum(p.followersCount);
         const followRate = followRateDisplay(report);
-        $("profileMutualRateNum").textContent = `${audit.followingsSampleTruncated ? "样本 " : ""}${followRate.rate}`;
+        const followingsReallyTruncated = Boolean(audit.followingsSampleTruncated && !audit.followingsListExhausted);
+        $("profileMutualRateNum").textContent = `${followingsReallyTruncated ? "样本 " : ""}${followRate.rate}`;
         $("profileMutualRateNum").title = followRate.detail;
         $("profileTotalTweetsNum").textContent = fmtNum(p.totalPostsCount);
 
@@ -2507,15 +2510,19 @@
                 /^单次加载 24 小时并已完成物理落盘（当前滚动保留近 30 天共 \d+ 条动态、\d+ 条互动）(?:（@\w+ 互动第 \d+ 名·已解锁全时间窗口）)?$/.test(rawNotice) ||
                 /^每日物理存储模式：\d+ 条动态、\d+ 条互动已落盘。(?:你位列 @\w+ 互动前 \d+（第 \d+ 名），每日自动同步最近 24 小时并落盘；)?单次仅加载 24 小时，动态保留近 30 天窗口数据。$/.test(rawNotice);
             const canContinueSync = Boolean(status?.canContinue);
-            const dataIncomplete = status?.timelineCovered === false || status?.inboundCovered === false ||
+            const inboundSearchDown = Boolean(status?.inboundFreeSearchUnavailable && status?.inboundCovered === false);
+            const dataIncomplete = status?.timelineCovered === false || (status?.inboundCovered === false && !inboundSearchDown) ||
                 (canContinueSync && pendingMetrics > 0 && (!Number.isFinite(unattemptedMetrics) || unattemptedMetrics > 0));
             const metricsUnavailable = !canContinueSync && pendingMetrics > 0 && unattemptedMetrics === 0;
             const followRateComplete = audit.followBackRateComplete ??
-                (!audit.followersSampleTruncated && !audit.followingsSampleTruncated && Number(audit.unknownFollowBackCount || 0) === 0);
+                ((!audit.followersSampleTruncated || audit.followersListExhausted)
+                    && (!audit.followingsSampleTruncated || audit.followingsListExhausted)
+                    && Number(audit.unknownFollowBackCount || 0) === 0);
             const relationIncomplete = state.pendingRelationshipChecks > 0 ||
                 !followRateComplete || Number(audit.unknownFollowBackCount || 0) > 0;
             const unexpectedNotice = Boolean(rawNotice && !isDemo && !knownDailyNotice && !knownSwrNotice && !knownStorageNotice);
-            const needsAttention = Boolean(status?.lastAttemptDegraded || relationIncomplete || unexpectedNotice ||
+            const effectiveDegraded = Boolean(status?.lastAttemptDegraded) && !(inboundSearchDown && status?.timelineCovered === true && !relationIncomplete && !canContinueSync);
+            const needsAttention = Boolean(effectiveDegraded || relationIncomplete || unexpectedNotice ||
                 (!status && (act.sampleCapped || shortCoverage)) ||
                 (canContinueSync && !dataIncomplete && !metricsUnavailable));
             let summaryText = "数据状态";
@@ -2527,6 +2534,8 @@
                 summaryText = "数据状态需留意";
             } else if (dataIncomplete) {
                 summaryText = "部分数据待补齐";
+            } else if (inboundSearchDown) {
+                summaryText = "动态与图谱已同步 · 入站搜索暂不可用";
             } else if (metricsUnavailable) {
                 summaryText = "部分指标暂不可得";
             } else if (status?.timelineCovered === true && status?.inboundCovered === true && pendingMetrics === 0) {
@@ -2750,8 +2759,13 @@
 
     function renderInteractionsPanel(report) {
         const inter = report.interactions;
+        const inboundNote = state.dailyCacheStatus?.inboundFreeSearchUnavailable
+            ? (Number(inter.totalInboundActions || 0) > 0
+                ? " · 已通过对话流同步来评（公开搜索 503 期间独立引用暂缓）"
+                : " · 已扫描主帖对话流（公开搜索 503 期间独立引用/提及暂缓）")
+            : "";
         $("interactionSummaryDesc").textContent =
-            `${inter.totalInteractedPeers} 人 · 去评 ${inter.totalOutboundActions} · 来评 ${inter.totalInboundActions}`;
+            `${inter.totalInteractedPeers} 人 · 去评 ${inter.totalOutboundActions} · 来评 ${inter.totalInboundActions}${inboundNote}`;
 
         syncInteractionFilterUI(inter);
         renderPeerList(report);
@@ -3217,9 +3231,26 @@
         }
         $("suggestCleanPillBtn").textContent = `建议取关 ${effectiveSuggestCount}`;
 
+        const followersReallyTruncated = Boolean(audit.followersSampleTruncated && !audit.followersListExhausted);
+        const followingsReallyTruncated = Boolean(audit.followingsSampleTruncated && !audit.followingsListExhausted);
+        const freeExhaustedDrift = Boolean(
+            (audit.followersSampleTruncated && audit.followersListExhausted) ||
+            (audit.followingsSampleTruncated && audit.followingsListExhausted)
+        );
         const limitations = [];
-        if (audit.followersSampleTruncated) limitations.push(`粉丝采样 ${fmtNum(audit.followersSampleCount)}`);
-        if (audit.followingsSampleTruncated) limitations.push("关注未全量");
+        if (followersReallyTruncated) limitations.push(`粉丝采样 ${fmtNum(audit.followersSampleCount)}`);
+        if (followingsReallyTruncated) limitations.push("关注未全量");
+        if (freeExhaustedDrift && !followersReallyTruncated && !followingsReallyTruncated) {
+            const p = report.profile || {};
+            const fgGap = Math.max(0, Number(p.followingCount || 0) - Number(audit.followingSampleCount || 0));
+            const frGap = Math.max(0, Number(p.followersCount || 0) - Number(audit.followersSampleCount || 0));
+            const gapParts = [];
+            if (fgGap > 0) gapParts.push(`关注差 ${fgGap}`);
+            if (frGap > 0) gapParts.push(`粉丝差 ${frGap}`);
+            limitations.push(gapParts.length > 0
+                ? `可见名单已拉全（资料计数${gapParts.join(" / ")}，含已注销或受限账号）`
+                : "可见名单已拉全（资料计数含少量已注销或受限账号差额）");
+        }
         const unknownFollowBackCount = Number(audit.unknownFollowBackCount || 0);
         const unknownFollowingCount = Number(audit.unknownFollowingCount || 0);
         const totalUnknown = unknownFollowBackCount + unknownFollowingCount;
@@ -3232,11 +3263,11 @@
         $("followScopeNote").hidden = limitations.length === 0;
 
         // An incomplete source list may omit members. An incomplete opposite list leaves sampled peers unresolved.
-        const pendingBack = unknownFollowBackCount > 0 || (audit.followersSampleTruncated && audit.unknownFollowBackCount == null);
-        const pendingFollowing = unknownFollowingCount > 0 || (audit.followingsSampleTruncated && audit.unknownFollowingCount == null);
-        const partialBack = audit.followingsSampleTruncated || pendingBack;
-        const partialFan = audit.followersSampleTruncated || pendingFollowing;
-        const partialMutual = (audit.followersSampleTruncated && audit.followingsSampleTruncated) || pendingBack || pendingFollowing;
+        const pendingBack = unknownFollowBackCount > 0 || (followersReallyTruncated && audit.unknownFollowBackCount == null);
+        const pendingFollowing = unknownFollowingCount > 0 || (followingsReallyTruncated && audit.unknownFollowingCount == null);
+        const partialBack = followingsReallyTruncated || pendingBack;
+        const partialFan = followersReallyTruncated || pendingFollowing;
+        const partialMutual = (followersReallyTruncated && followingsReallyTruncated) || pendingBack || pendingFollowing;
         const countLabel = (count, partial, pending) => {
             if (!Number.isInteger(count)) return "未确定";
             const exactCount = count.toLocaleString("zh-CN");

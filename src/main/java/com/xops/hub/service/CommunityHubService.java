@@ -777,14 +777,18 @@ public class CommunityHubService {
             AccountStore.StoredAccount savedReport;
             activeForegroundSyncs.incrementAndGet();
             try {
-                if (fromScheduledRetry && authorCaller && twitterApiIoProvider.isBackgroundPaidBudgetExhausted()) {
+                if (fromScheduledRetry && authorCaller && properties.hasTwitterApiIoKey()
+                        && twitterApiIoProvider.isBackgroundPaidBudgetExhausted()) {
                     throw new XDataProviderException(429, com.xops.hub.provider.UpstreamBudgetGuard.BUDGET_REACHED_MESSAGE);
                 }
                 AccountStore.StoredAccount baseStore = stored;
                 boolean staleOwnerFreeHead = authorCaller && !fromScheduledRetry && stored != null
                         && twitterApiIoProvider.canReadTimelineForFree("")
                         && (now.getEpochSecond() - stored.syncedAt() >= 45L);
-                boolean doHeadSync = (authorCaller && explicitActiveRefresh) || staleOwnerFreeHead || !canContinueDailyRefresh(stored, now);
+                boolean doHeadSync = (authorCaller && explicitActiveRefresh)
+                        || staleOwnerFreeHead
+                        || !canContinueDailyRefresh(stored, now)
+                        || (stored != null && stored.graphRefreshFailed());
                 outcome = bindPaidScope
                         ? com.xops.hub.provider.PaidCapabilityGate.withCaller(handleKey, expectedAccountId, authorCaller,
                                 () -> twitterApiIoProvider.syncStoreByHours(
@@ -793,28 +797,36 @@ public class CommunityHubService {
                                 handle, baseStore, targetSyncHours, doHeadSync, lightweightDaily, null, expectedAccountId);
                 verifyAccountOwner(outcome.store().profile(), handleKey, expectedAccountId);
                 savedReport = saveReportStore(handleKey, expectedAccountId, stored, outcome.store(), quotaEntry);
+                boolean paidReadActive = authorCaller && properties.hasTwitterApiIoKey();
+                long retryAnchor = Math.max(savedReport.dailyRefreshStartedAt(), savedReport.syncedAt());
+                boolean onlyBlockedByFreeSearch = !paidReadActive
+                        && twitterApiIoProvider.isFreeSearchCircuitOpen()
+                        && streamCoversDaily(savedReport.tweetCoverage(), retryAnchor)
+                        && unattemptedDailyMetrics(savedReport) == 0
+                        && !savedReport.graphRefreshFailed();
                 if (canQueueWorkspaceRetry(expectedAccountId)) {
-                    if (outcome.degraded() || outcome.dailyMetricBatchFailed()) {
+                    if ((outcome.degraded() || outcome.dailyMetricBatchFailed()) && !onlyBlockedByFreeSearch) {
                         rememberWorkspaceFailure(expectedAccountId, handleKey, workspaceRetryKey);
-                    } else if (isDailyRefreshComplete(savedReport) && assistantStore.tx(tx -> tx.clearWorkspaceRetry(expectedAccountId))
+                    } else if ((isDailyRefreshComplete(savedReport) || onlyBlockedByFreeSearch)
+                            && assistantStore.tx(tx -> tx.clearWorkspaceRetry(expectedAccountId))
                             && !backgroundRefreshes.containsKey(cacheKey)) {
                         backgroundRefreshStatuses.put(cacheKey, new BackgroundRefreshStatus("SUCCEEDED", requestedAt, Instant.now(),
                                 "", java.util.UUID.randomUUID().toString(), savedReport.syncedAtInstant()));
                     }
                 }
                 if (paidCapabilityGate != null && (authorCaller || properties.isFxtwitterEnabled())) {
-                    String retryCategory = authorCaller ? "twitterapi_io_read" : "fxtwitter_free_read";
-                    if (outcome.degraded()) {
+                    String retryCategory = paidReadActive ? "twitterapi_io_read" : "fxtwitter_free_read";
+                    if (outcome.degraded() && !onlyBlockedByFreeSearch) {
                         paidCapabilityGate.scheduleIdempotentRetry(
                                 workspaceRetryKey,
                                 retryCategory,
                                 scopedCaller,
                                 expectedAccountId,
-                                authorCaller ? "工作台付费同步存在未完成项" : "工作台免费公开数据同步存在未完成项",
+                                paidReadActive ? "工作台付费同步存在未完成项" : "工作台免费公开数据同步存在未完成项",
                                 () -> analyzeWorkspaceBundle(handle, ReportPeriod.HOURS_24, requestedProvider, false, clientIp, expectedAccountId, false, true, false, workspaceRetryKey),
-                                explicitActiveRefresh, authorCaller
+                                explicitActiveRefresh, paidReadActive
                         );
-                    } else {
+                    } else if (!outcome.degraded() || onlyBlockedByFreeSearch) {
                         paidCapabilityGate.markSucceeded(workspaceRetryKey);
                     }
                 }
@@ -827,7 +839,8 @@ public class CommunityHubService {
                     }
                 }
                 if (paidCapabilityGate != null && retryable && (authorCaller || properties.isFxtwitterEnabled())) {
-                    String retryCategory = authorCaller ? "twitterapi_io_read" : "fxtwitter_free_read";
+                    boolean paidReadActive = authorCaller && properties.hasTwitterApiIoKey();
+                    String retryCategory = paidReadActive ? "twitterapi_io_read" : "fxtwitter_free_read";
                     paidCapabilityGate.scheduleIdempotentRetry(
                             workspaceRetryKey,
                             retryCategory,
@@ -835,7 +848,7 @@ public class CommunityHubService {
                             expectedAccountId,
                             ex.getMessage(),
                             () -> analyzeWorkspaceBundle(handle, ReportPeriod.HOURS_24, requestedProvider, false, clientIp, expectedAccountId, false, true, false, workspaceRetryKey),
-                            explicitActiveRefresh, authorCaller
+                            explicitActiveRefresh, paidReadActive
                     );
                 }
                 if (stored != null && stored.profile() != null && temporaryReportFailure(ex)) {
@@ -1407,6 +1420,9 @@ public class CommunityHubService {
         if (!canContinue && canContinueDailyRefresh(stored, Instant.now())) {
             nextCheck = Instant.ofEpochSecond(stored.dailyRefreshStartedAt() + DAILY_REFRESH_SECONDS);
         }
+        boolean inboundFreeSearchUnavailable = !properties.hasTwitterApiIoKey()
+                && twitterApiIoProvider != null
+                && twitterApiIoProvider.isFreeSearchCircuitOpen();
         return new DailyCacheStatus(stored.syncedAtInstant(),
                 stored.dailyRefreshStartedAt() > 0 ? Instant.ofEpochSecond(stored.dailyRefreshStartedAt()) : null,
                 completed,
@@ -1415,7 +1431,8 @@ public class CommunityHubService {
                 canContinue, lastAttemptDegraded,
                 anchor > 0 ? Instant.ofEpochSecond(AccountStore.contiguousFrom(stored.tweetCoverage(), anchor)) : null,
                 anchor > 0 ? Instant.ofEpochSecond(AccountStore.contiguousFrom(stored.inboundCoverage(), anchor)) : null,
-                latestMetricFetchedAt > 0 ? Instant.ofEpochSecond(latestMetricFetchedAt) : null, nextCheck);
+                latestMetricFetchedAt > 0 ? Instant.ofEpochSecond(latestMetricFetchedAt) : null, nextCheck,
+                inboundFreeSearchUnavailable);
     }
 
     private String buildDailyRefreshNotice(AccountStore.StoredAccount stored, boolean complete) {
@@ -1703,10 +1720,22 @@ public class CommunityHubService {
             sb.append("部分请求暂时失败，下次会从断点继续补齐。");
         }
         if (st.followersTruncated() && st.profile() != null) {
-            sb.append(String.format("主页粉丝数 %d，已采集 %d 位，名单完整性存疑，缺席对象的回关状态待确认。",
-                    st.profile().followersCount(), st.followers().size()));
+            if (st.followersListExhausted()) {
+                sb.append(String.format("粉丝可见名单已拉全（%d/%d，差额为已注销或受限账号）。",
+                        st.followers().size(), st.profile().followersCount()));
+            } else {
+                sb.append(String.format("主页粉丝数 %d，已采集 %d 位，名单完整性存疑，缺席对象的回关状态待确认。",
+                        st.profile().followersCount(), st.followers().size()));
+            }
         }
-        if (st.followingsTruncated()) sb.append("关注名单不完整，未出现的账号不能认定为未关注。");
+        if (st.followingsTruncated()) {
+            if (st.followingsListExhausted() && st.profile() != null) {
+                sb.append(String.format("关注可见名单已拉全（%d/%d，差额为已注销或受限账号）。",
+                        st.followings().size(), st.profile().followingCount()));
+            } else {
+                sb.append("关注名单不完整，未出现的账号不能认定为未关注。");
+            }
+        }
         sb.append("互动指标为各推文最近采集快照；每次热更新最多额外刷新50条历史推文，其余历史指标可能尚未更新。");
         return sb.toString();
     }
@@ -1717,7 +1746,8 @@ public class CommunityHubService {
                 s.relationships(), s.followersTruncated(), s.degradedPartial(), s.coveredWindowDays(),
                 s.timelineTailTime(), s.timelineNextCursor(), s.timelineExhausted(),
                 s.mentionsTailTime(), s.mentionsNextCursor(), s.mentionsExhausted(), s.followingsTruncated(),
-                s.followingsRequestFailed(), s.followersRequestFailed()
+                s.followingsRequestFailed(), s.followersRequestFailed(),
+                s.followersListExhausted(), s.followingsListExhausted()
         );
     }
 
