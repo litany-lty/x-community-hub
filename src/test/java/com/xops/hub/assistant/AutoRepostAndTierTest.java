@@ -1104,10 +1104,23 @@ class AutoRepostAndTierTest {
                 "💡我更想听维护者怎么审这些补丁。\n\n这波挺稳", true, 280);
         assertThat(normalBulbLine).contains("💡我更想听维护者怎么审这些补丁。");
 
+        String multiParaSlop = OwnerQuoteStyleDistiller.enforceAdaptiveQuoteFormat(
+                "🎉 新一版编码模型上线。\n\n💡 省流重点：跨文件缓存成本直降 75%。\n\n归根结底，平时挂 Agent 啃大仓库终于不用心疼反复烧上下文了。",
+                false, 280);
+        assertThat(multiParaSlop).doesNotContain("归根结底").contains("平时挂 Agent 啃大仓库");
+        assertThat(PiAgentViralJudge.cleanStandaloneRewriteText(
+                "值得注意的是，长上下文缓存降价四分之三之后，Agent 跑大仓库的账彻底变了。\n\n总而言之，以前卡在反复读文件烧额度，现在终于能放开跑重活。"))
+                .doesNotContain("值得注意的是").doesNotContain("总而言之").contains("以前卡在反复读文件烧额度");
+
         ObjectMapper mapper = new ObjectMapper();
         assertThat(AssistantWorkflow.resolvePostPolishPrompt(mapper.createObjectNode()
                 .put("postPolishPrompt", OwnerQuoteStyleDistiller.LEGACY_V3_POLISH_PROMPT_PREFIX + "：旧版三段式")))
                 .isEqualTo(OwnerQuoteStyleDistiller.DEFAULT_POST_POLISH_PROMPT);
+        assertThat(AssistantWorkflow.resolvePostPolishPrompt(mapper.createObjectNode()
+                .put("postPolishPrompt", OwnerQuoteStyleDistiller.LEGACY_V4_POLISH_PROMPT_PREFIX + "\n2. 情绪真实切换")))
+                .isEqualTo(OwnerQuoteStyleDistiller.DEFAULT_POST_POLISH_PROMPT);
+        assertThat(OwnerQuoteStyleDistiller.isBuiltInQuotePolishPrompt(
+                OwnerQuoteStyleDistiller.LEGACY_V4_POLISH_PROMPT_PREFIX + "\n2. 旧版")).isTrue();
 
         AssistantStore store = new AssistantStore(tempDir.resolve("smart-quote-store"), mapper);
         Instant nowInstant = Instant.now();

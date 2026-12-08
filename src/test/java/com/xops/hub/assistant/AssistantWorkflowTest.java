@@ -1114,6 +1114,87 @@ class AssistantWorkflowTest {
         }
     }
 
+    @Test void metricRefreshAndIdenticalLongIntReingestDoNotDropClassifyOrLeaveTopicsPending() {
+        store.tx(t -> t.put("meta", "settings", AssistantWorkflow.settings(t).put("model", "fixture").put("contextTokens", 12000)));
+        // Seed one older topic so the new material has a candidate and enters CLASSIFY instead of skipping straight to SCORE
+        store.tx(tx -> {
+            AssistantWorkflow.ingest(tx, object()
+                    .put("id", "m-seed").put("authorId", "a1").put("username", "author1").put("authorName", "Author 1")
+                    .put("text", "OpenAI releases new Agent SDK tools for engineers with benchmark data.")
+                    .put("textStatus", "TEXT_ONLY").put("publishedAt", 1_732_500_000_000L)
+                    .put("views", 100L).put("likes", 5));
+            return null;
+        });
+
+        // 1. Ingest a new material with LongNode views=23L; re-ingesting identical data must NOT bump material version!
+        ObjectNode fresh = object()
+                .put("id", "m-race").put("authorId", "a2").put("username", "author2").put("authorName", "Author 2")
+                .put("text", "Vercel and Manus trim Agent SDK tools by 80% for faster engineering runs.")
+                .put("textStatus", "TEXT_ONLY").put("publishedAt", 1_732_600_000_000L)
+                .put("views", 23L).put("likes", 0);
+        store.tx(tx -> {
+            AssistantWorkflow.ingest(tx, fresh);
+            return null;
+        });
+        int vAfterFirst = store.tx(tx -> tx.get("material", "m-race").path("version").asInt());
+        store.tx(tx -> {
+            AssistantWorkflow.ingest(tx, fresh.deepCopy());
+            return null;
+        });
+        int vAfterDuplicate = store.tx(tx -> tx.get("material", "m-race").path("version").asInt());
+        assertThat(vAfterDuplicate).isEqualTo(vAfterFirst);
+
+        // 2. Even if live metrics legitimately change (views 23 -> 94) before CLASSIFY finishes, CLASSIFY must still commit and enqueue SCORE!
+        String topicId = store.tx(tx -> AssistantTopics.topicOf(tx, "m-race"));
+        ObjectNode classifyTask = store.tx(tx -> tx.matching("task", "stage", "CLASSIFY", 10)).stream()
+                .filter(t -> topicId.equals(t.path("topicId").asText()))
+                .findFirst().orElseThrow();
+        store.tx(tx -> {
+            AssistantWorkflow.ingest(tx, fresh.deepCopy().put("views", 94L).put("likes", 3));
+            return null;
+        });
+        int vAfterMetric = store.tx(tx -> tx.get("material", "m-race").path("version").asInt());
+        assertThat(vAfterMetric).isGreaterThan(vAfterFirst);
+
+        when(models.run(eq("CLASSIFY"), any(), any())).thenReturn(object().set("result", object()
+                .put("kind", "NEW_TOPIC").put("confidence", "HIGH").put("reason", "新独立工程案例")));
+        worker.execute(claim(classifyTask.path("id").asText()));
+        String decisionKind = store.tx(tx -> tx.get("topic", topicId).path("decision").path("kind").asText());
+        assertThat(decisionKind).isEqualTo("NEW_TOPIC");
+        assertThat(store.tx(tx -> tx.matching("task", "stage", "SCORE", 10)).stream()
+                .anyMatch(t -> topicId.equals(t.path("topicId").asText()))).isTrue();
+
+        // 3. Simulate an already-orphaned PENDING topic whose READY CLASSIFY task was dropped before the fix; recover() must reconcile & enqueue SCORE.
+        store.tx(tx -> {
+            ObjectNode orphanMat = object()
+                    .put("id", "m-orphan").put("authorId", "a3").put("username", "author3").put("authorName", "Author 3")
+                    .put("text", "Anthropic simplifies coding agent harness rules in production.")
+                    .put("textStatus", "TEXT_ONLY").put("publishedAt", 1_732_610_000_000L)
+                    .put("views", 50L).put("likes", 2);
+            String fp = AssistantWorkflow.materialContentFingerprint(orphanMat);
+            ObjectNode savedMat = tx.put("material", "m-orphan", orphanMat.put("contentFingerprint", fp));
+            tx.put("membership", "m-orphan", object().put("topicId", "t-orphan"));
+            AssistantTopics.persist(tx, "t-orphan", AssistantTopics.fresh("t-orphan", savedMat));
+            ObjectNode input = object().put("topicId", "t-orphan").put("materialId", "m-orphan")
+                    .put("membershipVersion", 1).put("topicVersion", 1);
+            input.set("material", savedMat);
+            input.putArray("candidates");
+            // Bump material version as old bug did
+            tx.put("material", "m-orphan", savedMat.deepCopy().put("views", 88L));
+            ObjectNode readyClassify = object().put("kind", "CLASSIFY").put("stage", "CLASSIFY").put("status", "READY")
+                    .put("topicId", "t-orphan").put("materialId", "m-orphan").put("finishedAt", 1_732_610_005_000L);
+            readyClassify.set("input", input);
+            readyClassify.set("result", object().put("kind", "NEW_TOPIC").put("confidence", "HIGH").put("reason", "已分类"));
+            tx.put("task", "task-orphan-classify", readyClassify);
+            return null;
+        });
+        worker.recover();
+        String orphanDecisionKind = store.tx(tx -> tx.get("topic", "t-orphan").path("decision").path("kind").asText());
+        assertThat(orphanDecisionKind).isEqualTo("NEW_TOPIC");
+        assertThat(store.tx(tx -> tx.matching("task", "stage", "SCORE", 20)).stream()
+                .anyMatch(t -> "t-orphan".equals(t.path("topicId").asText()))).isTrue();
+    }
+
     private ObjectNode claim(String id) {
         return store.tx(t->t.put("task",id,t.get("task",id).put("attempt",AssistantWorkflow.id()).put("status","RUNNING")));
     }

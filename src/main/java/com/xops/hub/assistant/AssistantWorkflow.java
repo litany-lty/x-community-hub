@@ -287,6 +287,34 @@ public final class AssistantWorkflow {
             throw new XDataProviderException(409,"另一个页面已保存新版本，请保留当前文字并重新载入");
     }
 
+    static boolean jsonSemanticallyEqual(JsonNode a, JsonNode b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        if (a.isIntegralNumber() && b.isIntegralNumber()) {
+            return a.longValue() == b.longValue();
+        }
+        if (a.isNumber() && b.isNumber()) {
+            return a.decimalValue().compareTo(b.decimalValue()) == 0;
+        }
+        if (a.isObject() && b.isObject()) {
+            if (a.size() != b.size()) return false;
+            var it = a.fields();
+            while (it.hasNext()) {
+                var e = it.next();
+                if (!b.has(e.getKey()) || !jsonSemanticallyEqual(e.getValue(), b.get(e.getKey()))) return false;
+            }
+            return true;
+        }
+        if (a.isArray() && b.isArray()) {
+            if (a.size() != b.size()) return false;
+            for (int i = 0; i < a.size(); i++) {
+                if (!jsonSemanticallyEqual(a.get(i), b.get(i))) return false;
+            }
+            return true;
+        }
+        return a.equals(b);
+    }
+
     static String field(JsonNode body,String key) {
         String value=body.path(key).asText("").strip();
         if(value.isBlank()) throw new IllegalArgumentException("缺少 "+key);
@@ -306,7 +334,7 @@ public final class AssistantWorkflow {
                     "authorFollowersCount", "kind", "hasMedia", "media", "links", "selfThreadReply", "pinned")) {
                 if (source.hasNonNull(field)) refreshed.set(field, source.get(field));
             }
-            if (!refreshed.equals(previous)) tx.put("material", materialId, refreshed);
+            if (!jsonSemanticallyEqual(refreshed, previous)) tx.put("material", materialId, refreshed);
             return;
         }
         long now = System.currentTimeMillis();

@@ -38,8 +38,55 @@ public final class AssistantWorker {
                 else t.put("status","INTERRUPTED").put("error","服务已重启，上游结果未知。可从已保存阶段继续。");
                 t.remove("attempt"); tx.put("task",t.path("id").asText(),t);
             }
+            reconcileOrphanedPendingTopics(tx);
             return null;
         });
+    }
+
+    private void reconcileOrphanedPendingTopics(AssistantStore.Tx tx) {
+        var pendingTopics = tx.matching("topic", "status", "PENDING", -1);
+        if (pendingTopics.isEmpty()) return;
+        Set<String> busyOrScoredTopics = new HashSet<>();
+        Map<String, ObjectNode> latestReadyClassifyByTopic = new HashMap<>();
+        for (ObjectNode task : tx.all("task")) {
+            String tid = task.path("topicId").asText("");
+            if (tid.isBlank()) tid = task.path("input").path("topicId").asText("");
+            if (tid.isBlank()) continue;
+            String status = task.path("status").asText("");
+            String kind = task.path("kind").asText("");
+            if (Set.of("QUEUED", "RUNNING", "WAITING_STYLE", "WAITING_SAMPLES").contains(status)
+                    || "SCORE".equals(kind)) {
+                busyOrScoredTopics.add(tid);
+            }
+            if ("CLASSIFY".equals(kind) && "READY".equals(status)
+                    && task.path("result").isObject() && task.path("input").isObject()) {
+                ObjectNode prev = latestReadyClassifyByTopic.get(tid);
+                long curTs = Math.max(task.path("finishedAt").asLong(0L), task.path("updatedAt").asLong(0L));
+                long prevTs = prev == null ? -1L : Math.max(prev.path("finishedAt").asLong(0L), prev.path("updatedAt").asLong(0L));
+                if (prev == null || curTs >= prevTs) {
+                    latestReadyClassifyByTopic.put(tid, task);
+                }
+            }
+        }
+        for (ObjectNode topic : pendingTopics) {
+            String tid = topic.path("id").asText("");
+            if (tid.isBlank() || topic.has("score") || topic.has("decision")
+                    || topic.path("materialIds").isEmpty() || busyOrScoredTopics.contains(tid)) {
+                continue;
+            }
+            ObjectNode ready = latestReadyClassifyByTopic.get(tid);
+            if (ready == null) continue;
+            ObjectNode taskCopy = ready.deepCopy();
+            ObjectNode inputCopy = (ObjectNode) taskCopy.path("input");
+            ObjectNode decision = (ObjectNode) taskCopy.path("result");
+            ObjectNode exec = taskCopy.path("execution").path("CLASSIFY").isObject()
+                    ? (ObjectNode) taskCopy.path("execution").path("CLASSIFY")
+                    : object();
+            classify(tx, taskCopy, inputCopy, decision, exec);
+            if ("QUEUED".equals(taskCopy.path("status").asText())) {
+                tx.put("task", taskCopy.path("id").asText(), taskCopy);
+            }
+        }
     }
 
     @PreDestroy void close() { workers.shutdownNow(); }
@@ -441,10 +488,20 @@ public final class AssistantWorker {
         return true;
     }
 
+    private static boolean sameMaterialContent(JsonNode current, JsonNode snapshot) {
+        if (current == null || snapshot == null || !current.isObject() || !snapshot.isObject()) return false;
+        String curFp = current.path("contentFingerprint").asText("");
+        String snapFp = snapshot.path("contentFingerprint").asText("");
+        if (!curFp.isBlank() && !snapFp.isBlank()) {
+            return curFp.equals(snapFp);
+        }
+        return ver(current) == ver(snapshot);
+    }
+
     private void classify(AssistantStore.Tx tx,ObjectNode task,ObjectNode input,ObjectNode decision,ObjectNode execution) {
         String mid=input.path("materialId").asText(), own=input.path("topicId").asText();
         var material=tx.get("material",mid);
-        if(ver(material)!=ver(input.path("material")) || !own.equals(AssistantTopics.topicOf(tx,mid))
+        if(material==null || !sameMaterialContent(material, input.path("material")) || !own.equals(AssistantTopics.topicOf(tx,mid))
                 || ver(tx.get("membership",mid))!=input.path("membershipVersion").asInt()) return;
         var topic=tx.get("topic",own);
         if(topic==null) return;

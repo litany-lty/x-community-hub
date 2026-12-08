@@ -29,7 +29,7 @@ public final class OwnerQuoteStyleDistiller {
     private static final Pattern BRIEF_TLDR_LINE = Pattern.compile("^(?:💡\\s*)?省流重点[：:].*$");
     private static final Pattern TRAILING_QUESTION_PARAGRAPH = Pattern.compile("[？?][\\p{So}\\p{Mn}\\p{Sk}\\p{Cn}\\p{Zs}\\s\\u200D]*$");
     private static final Pattern AI_SLOP_OPENINGS = Pattern.compile(
-            "^(?:值得注意的是[，,：:]?|总而言之[，,：:]?|综上所述[，,：:]?|不得不说[，,：:]?|不可否认[，,：:]?|众所周知[，,：:]?)\\s*");
+            "^(?:值得注意的是[，,：:]?|总而言之[，,：:]?|综上所述[，,：:]?|归根结底[，,：:]?|毫无疑问[，,：:]?|不得不说[，,：:]?|不可否认[，,：:]?|众所周知[，,：:]?)\\s*");
     private static final Pattern SUBJECTIVE_STANCE_HINT = Pattern.compile(
             "(?:降智|懒得|真香|离谱|说实话|没用|舒服|抠|危机|急了|失望|卡|额度|重置|不如|还是|翻车|折腾|肉疼)");
 
@@ -66,16 +66,16 @@ public final class OwnerQuoteStyleDistiller {
                - **严禁写「💡 省流重点：」**！原帖只有一句话时再写省流就是机器凑字数。
                - 固定 **2 段（共 2 句，段间空一行）**：
                  · 第 1 段（1 句）：`🎉` 或 `🚨` 开头，用大白话直接说清是谁宣布/上线了什么。
-                 · 第 2 段（1 句）：结合 `authorBio`（作者所属公司/身份）、`currentHotContext`（圈内竞争热点）与 `ownerRecentStances` / `ownerPreferences`（我的真实体感态度），直接给出内行洞察、犀利判断或真实吐槽。
+                 · 第 2 段（1 句）：结合 `authorBio`（作者所属公司/身份）、`currentHotContext`（圈内竞争热点）与 `ownerRecentStances` / `ownerPreferences`（我的真实体感态度），直接点破这次变动最具体的认知差、成本账或槽点（拒绝骑墙和稀泥）。
             2. 【长帖/多要点提炼（briefFlashPost = false：原帖包含多项更新、数据指标或长文解析）】
                - 采用 **3 段式（共 3～4 句，段间空一行）**：
                  · 第 1 段：`🎉` 或 `🚨` 开头挑明谁发了什么关键更新 + 第一反应。
-                 · 第 2 段：以 `💡 省流重点：` 开头，用人话拎出最硬核的 1～2 个变化、数字或适用范围。
-                 · 第 3 段：结合自身重度 AI/开发体验给出直白判断或共鸣收尾。
-            二、语气随情绪自然切换 + 严禁机械废话：
-            - 吐槽、泼冷水、看穿大厂危机公关时要干脆犀利，可用 `……` 留白或冷幽默收尾，**绝对不要硬塞「啦 / 呀 / ～」和猫猫表情**。
-            - 只有遇到真正好用、省钱、爽到的更新时，才自然带点轻松语气或贴合情绪的猫猫表情（`😺`/`😽`/`😼`）。
-            - **严禁空洞废话与提问收尾**：禁止写「具体细节原帖没说」「功能上线是好事，细节也得跟上」「这一步才见功夫」「值得关注」「分水岭」等公关腔，也严禁在结尾加提问句。
+                 · 第 2 段：以 `💡 省流重点：` 开头，用人话拎出最硬核、具体可核验的 1～2 个变化、数字或适用边界（不用「提升明显/体验更好」这类空话充数）。
+                 · 第 3 段：瞄准重度 AI/开发同行最关心的具体痛点给出唯一明确判断，说完即止。
+            二、遮名复制粘贴自检 + 情绪真实切换（humanizer-zh）：
+            - **遮名复制粘贴测试**：自检末段点评——如果把公司/产品名遮住就能直接贴到别的更新下面（如「大家都在卷体验，谁稳谁赢」），说明是万金油废话，必须重写成紧咬本次具体机制的判断。
+            - **语气自然 & 朗读顺口**：像跟同行吃午饭随口直聊；吐槽、泼冷水、看穿大厂套路时干脆犀利（可用 `……` 留白收尾），**绝对不要硬塞「啦 / 呀 / ～」和猫猫表情**；只有真正好用省钱的更新才自然带点轻松语气或猫猫表情（`😺`/`😽`/`😼`）。
+            - **说完即止，拒憋金句**：禁止写「具体细节原帖没说」「功能上线是好事，细节也得跟上」「这一步才见功夫」「值得关注」「分水岭」「不是 X 而是 Y」等套话，不硬凹升华金句，也严禁在结尾加提问句。
             """.strip();
 
     public static final List<String> SIGNATURE_QUOTE_EXAMPLES = List.of(
@@ -88,12 +88,13 @@ public final class OwnerQuoteStyleDistiller {
     public static final String LEGACY_V1_POLISH_PROMPT_PREFIX = "把上面的初稿按我平时发推跟熟人随口聊天的口吻彻底重写一遍";
     public static final String LEGACY_V2_POLISH_PROMPT_PREFIX = "把上面的初稿严格按我面对「模型发布 / 重大新闻 / 更新通知」的【统一四段式固定模版】";
     public static final String LEGACY_V3_POLISH_PROMPT_PREFIX = "把上面的初稿严格按我面对「模型发布 / 重大新闻 / 更新通知」的【统一三段式固定模版】";
+    public static final String LEGACY_V4_POLISH_PROMPT_PREFIX = "对照【被引用原帖】和上下文（`briefFlashPost`、`authorBio`、`currentHotContext`、`ownerRecentStances`），把初稿打磨成真人内行口吻：\n1. 结构自适应：若 `briefFlashPost = true`（一句话短快讯），彻底删掉「💡 省流重点：」及其废话（如「原帖没说细节」），只保留 2 段（第 1 段 `🎉/🚨` 挑明谁发了什么；第 2 段直接结合大厂处境和我的真实使用体感给出判断或吐槽）。";
 
     public static final String DEFAULT_POST_POLISH_PROMPT = """
-            对照【被引用原帖】和上下文（`briefFlashPost`、`authorBio`、`currentHotContext`、`ownerRecentStances`），把初稿打磨成真人内行口吻：
-            1. 结构自适应：若 `briefFlashPost = true`（一句话短快讯），彻底删掉「💡 省流重点：」及其废话（如「原帖没说细节」），只保留 2 段（第 1 段 `🎉/🚨` 挑明谁发了什么；第 2 段直接结合大厂处境和我的真实使用体感给出判断或吐槽）。只有长帖/多要点更新才保留 3 段（含 `💡 省流重点：`）。
-            2. 情绪真实切换：吐槽、看穿套路或泼冷水时语气要干脆犀利（可用 `……` 收尾），删掉违和的「啦 / 呀 / ～」和猫猫表情；真香更新才自然保留轻松感与 `😺/😽/😼`。
-            3. 去 AI 公关腔：删光「功能上线是好事，细节也得跟上」「这一步才见功夫」「才是真本事」「分水岭」「值得关注」等套话，严禁在末尾加反问或提问句。
+            对照【被引用原帖】和上下文（`briefFlashPost`、`authorBio`、`currentHotContext`、`ownerRecentStances`），按「重构而非磨皮」原则把初稿改成真人内行口吻：
+            1. 结构自适应：若 `briefFlashPost = true`（一句话短快讯），彻底删掉「💡 省流重点：」及其凑字废话，只留 2 段（第 1 段 `🎉/🚨` 一句话说清谁发了什么；第 2 段紧咬具体机制、大厂处境与我的真实体感给出唯一明确判断）。仅长帖/多要点更新保留 3 段（含具体可核验的 `💡 省流重点：`）。
+            2. 遮名复制粘贴测试 & 说完即止：把产品名遮住后若某句点评能直接贴到别的更新底下，一律删改重锚具体卡点（如配额计费、上下文损耗、断连限流、降智体感）；保留跟同行午饭闲聊的鲜活粗粝感，顺口不绕弯，核心意思落地即停，不硬憋升华金句。
+            3. 情绪真实切换 & 去公关腔：吐槽、泼冷水时干脆犀利（可用 `……` 收尾），删掉违和的「啦 / 呀 / ～」和猫猫表情；真香更新才自然带 `😺/😽/😼`。删光「功能上线是好事，细节也得跟上」「这一步才见功夫」「才是真本事」「分水岭」「值得关注」「不是 X 而是 Y」等套话，严禁文末提问。
             """.strip();
 
     private OwnerQuoteStyleDistiller() { }
@@ -103,7 +104,8 @@ public final class OwnerQuoteStyleDistiller {
         if (saved.isEmpty()
                 || saved.startsWith(LEGACY_V1_POLISH_PROMPT_PREFIX)
                 || saved.startsWith(LEGACY_V2_POLISH_PROMPT_PREFIX)
-                || saved.startsWith(LEGACY_V3_POLISH_PROMPT_PREFIX)) {
+                || saved.startsWith(LEGACY_V3_POLISH_PROMPT_PREFIX)
+                || saved.startsWith(LEGACY_V4_POLISH_PROMPT_PREFIX)) {
             return DEFAULT_POST_POLISH_PROMPT;
         }
         return saved;
@@ -115,7 +117,8 @@ public final class OwnerQuoteStyleDistiller {
                 || saved.equals(DEFAULT_POST_POLISH_PROMPT)
                 || saved.startsWith(LEGACY_V1_POLISH_PROMPT_PREFIX)
                 || saved.startsWith(LEGACY_V2_POLISH_PROMPT_PREFIX)
-                || saved.startsWith(LEGACY_V3_POLISH_PROMPT_PREFIX);
+                || saved.startsWith(LEGACY_V3_POLISH_PROMPT_PREFIX)
+                || saved.startsWith(LEGACY_V4_POLISH_PROMPT_PREFIX);
     }
 
     public static boolean isBriefFlashPost(String postText, String quotedText, String articleText) {
@@ -387,7 +390,7 @@ public final class OwnerQuoteStyleDistiller {
         ObjectNode out = existing != null ? existing.deepCopy() : object();
         out.put("profile", DEFAULT_DISTILLED_QUOTE_PROFILE)
                 .put("distilledPersonaProfile", distilledPersona)
-                .put("voiceRevision", "2026-11-26-v6")
+                .put("voiceRevision", "2026-12-08-v7")
                 .put("maxSentences", MAX_QUOTE_SENTENCES)
                 .put("historicalOwnerSampleCount", ownerSamples.size())
                 .put("historicalQuoteSampleCount", quoteSamples.size());
@@ -415,10 +418,10 @@ public final class OwnerQuoteStyleDistiller {
             }
         }
         if (existing == null
-                || !"2026-11-26-v6".equals(existing.path("voiceRevision").asText(""))
+                || !"2026-12-08-v7".equals(existing.path("voiceRevision").asText(""))
                 || !distilledPersona.equals(existing.path("distilledPersonaProfile").asText(""))
                 || ownerSamples.size() != existing.path("historicalOwnerSampleCount").asInt(-1)) {
-            out.put("voiceRevision", "2026-11-26-v6");
+            out.put("voiceRevision", "2026-12-08-v7");
             tx.put("meta", "quote_style", out);
         }
         return out;
@@ -457,6 +460,11 @@ public final class OwnerQuoteStyleDistiller {
         return enforceAdaptiveQuoteFormat(rawComment, false, maxCodePoints);
     }
 
+    static String stripLeadingSlopOpening(String line) {
+        if (line == null || line.isBlank()) return "";
+        return AI_SLOP_OPENINGS.matcher(line.strip()).replaceFirst("").strip();
+    }
+
     /**
      * Strips code fences / AI-slop filler, drops redundant "💡 省流重点：" sections on brief flash posts,
      * removes trailing interactive question paragraphs, caps sentences at <= 5, and caps code points.
@@ -464,7 +472,7 @@ public final class OwnerQuoteStyleDistiller {
     public static String enforceAdaptiveQuoteFormat(String rawComment, boolean briefFlashPost, int maxCodePoints) {
         String cleaned = stripWrappingQuotesOrFences(rawComment);
         if (cleaned.isBlank()) return "";
-        cleaned = AI_SLOP_OPENINGS.matcher(cleaned).replaceFirst("");
+        cleaned = stripLeadingSlopOpening(cleaned);
         cleaned = cleaned.replaceAll("\\n{3,}", "\n\n").strip();
 
         String[] paragraphs = cleaned.split("\\n\\n+");
@@ -474,9 +482,9 @@ public final class OwnerQuoteStyleDistiller {
             if (totalSentences >= MAX_QUOTE_SENTENCES) break;
             String[] lines = para.split("\\n");
             List<String> keptLines = new ArrayList<>();
-            for (String line : lines) {
+            for (int lineIdx = 0; lineIdx < lines.length; lineIdx++) {
                 if (totalSentences >= MAX_QUOTE_SENTENCES) break;
-                String trimmedLine = line.strip();
+                String trimmedLine = lineIdx == 0 ? stripLeadingSlopOpening(lines[lineIdx]) : lines[lineIdx].strip();
                 if (trimmedLine.isEmpty()) continue;
                 if (briefFlashPost && BRIEF_TLDR_LINE.matcher(trimmedLine).matches()) {
                     continue;
