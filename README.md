@@ -186,7 +186,7 @@ HttpSession 空闲超时默认 1 小时，持久登录 Cookie/加密记录继续
 
 ## 许可证
 
-项目代码采用 [MIT 许可证](LICENSE)。
+项目代码采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（禁止 Anthropic 及其旗下模型使用）。
 
 ## 私人内容助手
 
