@@ -1,0 +1,1251 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="lights-out">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" id="metaThemeColor" content="#000000" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="X 运营工作台" />
+    <title>X 社区运营工作台 · Community Ops Hub</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/author-avatar.webp" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23000'/%3E%3Cpath fill='%23fff' d='M17.53 3h2.93l-6.4 7.32L21.6 21h-5.9l-4.62-6.04L5.8 21H2.86l6.85-7.83L2.48 3h6.05l4.18 5.52L17.53 3zm-1.03 16.24h1.62L7.65 4.67H5.9l10.6 14.57z'/%3E%3C/svg%3E" />
+    <link rel="preconnect" href="https://pbs.twimg.com" crossorigin />
+    <link rel="dns-prefetch" href="https://pbs.twimg.com" />
+    <script>
+        try {
+            var t = localStorage.getItem("xops_theme");
+            if (t === "lights-out" || t === "dim" || t === "light") {
+                document.documentElement.setAttribute("data-theme", t);
+                var m = document.getElementById("metaThemeColor");
+                if (m) m.setAttribute("content", t === "light" ? "#ffffff" : t === "dim" ? "#15202b" : "#000000");
+            }
+        } catch (_) {}
+    </script>
+    <link rel="stylesheet" href="/styles.css?v=20261218d" />
+</head>
+<body>
+<div class="x-shell">
+    <!-- 左侧导航栏（复刻 X 主导航） -->
+    <aside class="left-rail">
+        <div class="left-rail-inner">
+            <div class="brand-row">
+                <button class="x-logo-btn" id="logoHomeBtn" type="button" title="X 社区运营工作台">
+                    <svg viewBox="0 0 24 24" aria-hidden="true" class="x-logo-svg">
+                        <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"></path>
+                    </svg>
+                    <span class="brand-title">运营工作台</span>
+                </button>
+            </div>
+
+            <nav class="nav-menu" id="leftNavMenu" aria-label="核心运营模块">
+                <button class="nav-item active" data-tab="activity" type="button" aria-current="page">
+                    <svg viewBox="0 0 24 24" class="nav-icon"><path d="M8.75 21V3h2v18h-2zM18 21V8.5h2V21h-2zM4 21l.004-10h2L6 21H4zm9.248 0v-7h2v7h-2z"/></svg>
+                    <span class="nav-label">活跃</span>
+                </button>
+
+                <button class="nav-item" data-tab="interactions" type="button">
+                    <svg viewBox="0 0 24 24" class="nav-icon"><path d="M4.5 3.88l4.432 4.14-1.364 1.46L5.5 7.55V16c0 1.1.896 2 2 2H13v2H7.5c-2.209 0-4-1.79-4-4V7.55L1.432 9.48.068 8.02 4.5 3.88zM16.5 6H11V4h5.5c2.209 0 4 1.79 4 4v8.45l2.068-1.930 1.364 1.46-4.432 4.14-4.432-4.14 1.364-1.46 2.068 1.93V8c0-1.1-.896-2-2-2z"/></svg>
+                    <span class="nav-label">互动</span>
+                    <span class="nav-badge" id="navInteractBadge" hidden title="待你回复或回访的人数">0</span>
+                </button>
+
+                <button class="nav-item" data-tab="follow-audit" data-paid-entry type="button" hidden>
+                    <svg viewBox="0 0 24 24" class="nav-icon"><path d="M10 4c-1.105 0-2 .9-2 2s.895 2 2 2 2-.9 2-2-.895-2-2-2zM6 6c0-2.21 1.791-4 4-4s4 1.79 4 4-1.791 4-4 4-4-1.79-4-4zm13 4v3h2v-3h3V8h-3V5h-2v3h-3v2h3zM3.651 19h12.698c-.337-1.8-1.023-3.210-1.945-4.19C13.318 13.65 11.838 13 10 13s-3.317.65-4.404 1.81c-.922.98-1.608 2.39-1.945 4.19zm.486-5.56C5.627 11.85 7.648 11 10 11s4.373.85 5.863 2.44c1.477 1.58 2.366 3.8 2.632 6.46l.11 1.1H1.395l.11-1.1c.266-2.66 1.155-4.88 2.632-6.46z"/></svg>
+                    <span class="nav-label">关注</span>
+                    <span class="nav-badge" id="navUnfollowBadge" hidden>0</span>
+                </button>
+
+                <button class="nav-item" data-tab="timing" type="button">
+                    <svg viewBox="0 0 24 24" class="nav-icon"><path d="M12 1.75C6.34 1.75 1.75 6.34 1.75 12S6.34 22.25 12 22.25 22.25 17.660 22.25 12 17.66 1.75 12 1.75zm0 18.5c-4.56 0-8.25-3.69-8.25-8.25S7.44 3.75 12 3.75s8.25 3.69 8.25 8.25-3.69 8.25-8.25 8.25zm.75-13h-1.5v5.69l4.28 2.57.77-1.29-3.55-2.13V7.25z"/></svg>
+                    <span class="nav-label">内容</span>
+                </button>
+
+                <button class="nav-item" data-tab="circle" type="button">
+                    <svg viewBox="0 0 24 24" class="nav-icon"><path d="M12 2l2.9 6.26L22 9.27l-5 4.87 1.18 6.86L12 17.77 5.82 21 7 14.14 2 9.27l7.1-1.01L12 2z"/></svg>
+                    <span class="nav-label">战报</span>
+                </button>
+
+                <button class="nav-item" data-tab="schedule" data-paid-entry type="button" hidden>
+                    <svg viewBox="0 0 24 24" class="nav-icon"><path d="M7 2v2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2h-2V2h-2v2H9V2H7zm12 8H5v10h14V10zm-5.5 2v3.7l2.9 1.7-.75 1.3L12 16.5V12h1.5z"/></svg>
+                    <span class="nav-label">定时</span>
+                    <span class="nav-badge" id="navScheduleBadge" hidden title="逾期待确认或待发布推文数">0</span>
+                </button>
+            </nav>
+
+            <!-- 左下角当前授权账号胶囊 -->
+            <div class="rail-account-pill" id="railAccountPill" hidden>
+                <div class="avatar-circle sm" id="railAvatar" data-i18n-ignore>X</div>
+                <div class="rail-account-meta">
+                    <div class="rail-account-name" id="railDisplayName" data-i18n-ignore>未授权登录</div>
+                    <div class="rail-account-handle" id="railHandle" data-i18n-ignore>请先登录本人 X 账号</div>
+                </div>
+                <button type="button" class="mini-logout-btn" id="railLogoutBtn" hidden title="退出 X 登录">退出</button>
+            </div>
+        </div>
+    </aside>
+
+    <!-- 中间主内容区 -->
+    <main class="center-feed">
+        <!-- 错误提示横幅 -->
+        <div id="errorToast" class="error-banner" role="alert" aria-live="assertive" hidden>
+            <span id="errorToastText" class="error-banner-text"></span>
+            <button type="button" id="errorToastCloseBtn" class="error-close-btn" aria-label="关闭提示" title="关闭提示">×</button>
+        </div>
+
+        <!-- ==================== 未登录状态：X 官方授权门禁卡片 ==================== -->
+        <section id="authGateSection" class="auth-gate-wrap">
+            <div class="auth-gate-card">
+                <div class="auth-gate-head">
+                    <div class="auth-gate-logo">
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"></path>
+                        </svg>
+                    </div>
+                    <div class="auth-gate-actions">
+                        <select id="gateLanguageSelect" class="x-select language-select" aria-label="选择语言">
+                            <option value="zh-CN" lang="zh-CN" data-i18n-ignore>中文</option>
+                            <option value="en" lang="en" data-i18n-ignore>English</option>
+                            <option value="ja" lang="ja" data-i18n-ignore>日本語</option>
+                            <option value="ko" lang="ko" data-i18n-ignore>한국어</option>
+                        </select>
+                        <button class="utility-btn gate-theme-btn" id="gateThemeBtn" type="button" title="切换主题" aria-label="切换主题">
+                            <svg viewBox="0 0 24 24" class="sm-icon" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></svg>
+                            <span class="theme-btn-text">纯黑</span>
+                        </button>
+                    </div>
+                </div>
+                <h1 class="auth-gate-title">X 运营工作台</h1>
+                <div class="auth-gate-features" aria-label="核心功能">
+                    <span class="gate-feature-chip">互动回访</span>
+                    <span class="gate-feature-chip" data-paid-entry hidden>关注清理</span>
+                    <span class="gate-feature-chip">草稿体检</span>
+                    <span class="gate-feature-chip">运营战报</span>
+                    <span class="gate-feature-chip" data-paid-entry hidden>定时发推</span>
+                </div>
+
+                <div class="auth-gate-meta">
+                    <span>默认只读</span>
+                    <span>账号隔离</span>
+                    <span>30天滚动窗口</span>
+                </div>
+
+                <div class="auth-gate-cta-area">
+                    <button type="button" class="auth-gate-login-btn" id="gateLoginBtn" disabled aria-busy="true">
+                        <svg viewBox="0 0 24 24" class="oauth-x-icon"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"></path></svg>
+                        <span>正在连接…</span>
+                    </button>
+                    <p id="authGateFeedback" class="inline-feedback is-error" role="alert" hidden></p>
+                </div>
+
+                <div class="auth-gate-footer">
+                    <button type="button" class="gate-author-btn" id="gateAuthorBtn">作者 · 开源仓库</button>
+                </div>
+
+                <!-- 若服务端 application.yml 尚未填写 oauth-client-id，向站长展示纯只读指引 -->
+                <div id="oauthAdminSetupHint" class="oauth-setup-hint" hidden>
+                    <div class="oauth-setup-title">待配置 X OAuth 2.0 Client ID</div>
+                    <p>
+                        在 <a href="https://developer.x.com/en/portal/dashboard" target="_blank" rel="noopener noreferrer">X Developer Portal ↗</a>
+                        将 Callback URI 设为 <code id="gateCallbackUriText">http://localhost:8080/api/auth/x/callback</code>，填写
+                        <code>application.yml</code> 后重启服务。
+                    </p>
+                </div>
+            </div>
+        </section>
+
+        <!-- ==================== 已登录状态：本人专属运营工作台 ==================== -->
+        <div id="authenticatedWorkspace" data-active-tab="activity" hidden>
+            <!-- 吸顶栏：时间窗口 + 状态与模式入口（两行自解释布局） -->
+            <header class="sticky-topbar">
+                <div class="self-topbar-row">
+                    <div class="window-seg-wrap">
+                        <div class="window-seg" role="group" aria-label="统计时间范围">
+                            <button type="button" class="seg-btn active" data-period="HOURS_24" data-days="1" data-label="24小时" title="近 24 小时">24小时</button>
+                            <button type="button" class="seg-btn" data-period="HOURS_48" data-days="2" data-label="48小时" title="近 48 小时">48小时</button>
+                            <button type="button" class="seg-btn" data-period="WEEK" data-days="7" data-label="7天" title="近 7 天">7天</button>
+                            <button type="button" class="seg-btn" data-period="MONTH" data-days="30" data-label="30天" title="近 30 天">30天</button>
+                        </div>
+                    </div>
+
+                    <div class="topbar-actions">
+                        <button type="button" class="refresh-status-btn" id="forceRefreshBtn" title="数据同步状态">同步中…</button>
+                        <details class="workspace-settings" id="workspaceSettings">
+                            <summary class="icon-circle-btn" id="workspaceSettingsToggle" aria-label="设置" title="设置">
+                                <svg viewBox="0 0 24 24" class="sm-icon" aria-hidden="true" fill="none"><path d="m9.5 3-.6 2.1-1.8 1L5 5.6 2.5 9.9 4 11.4v2L2.5 15 5 19.3l2.1-.5 1.8 1 .6 2.2h5l.6-2.2 1.8-1 2.1.5 2.5-4.3-1.5-1.6v-2l1.5-1.5L19 5.6l-2.1.5-1.8-1-.6-2.1h-5Z"/><circle cx="12" cy="12.5" r="3"/></svg>
+                            </summary>
+                            <div class="settings-menu" role="group" aria-label="工作台设置">
+                                <div class="settings-account-head" id="settingsAccountHead" hidden>
+                                    <div class="avatar-circle sm" id="settingsAccountAvatar" data-i18n-ignore>X</div>
+                                    <div class="settings-account-meta">
+                                        <div class="settings-account-name" id="settingsAccountName" data-i18n-ignore></div>
+                                        <div class="settings-account-handle" id="settingsAccountHandle" data-i18n-ignore></div>
+                                    </div>
+                                </div>
+                                <label class="settings-language-row" for="languageSelect">
+                                    <span>语言</span>
+                                    <select id="languageSelect" class="x-select language-select" aria-label="选择语言">
+                                        <option value="zh-CN" lang="zh-CN" data-i18n-ignore>中文</option>
+                                        <option value="en" lang="en" data-i18n-ignore>English</option>
+                                        <option value="ja" lang="ja" data-i18n-ignore>日本語</option>
+                                        <option value="ko" lang="ko" data-i18n-ignore>한국어</option>
+                                    </select>
+                                </label>
+                                <button type="button" class="settings-menu-item" id="topbarThemeBtn" title="切换主题" aria-label="切换主题">
+                                    <span>主题</span> <span class="theme-btn-text">纯黑</span>
+                                </button>
+                                <button type="button" class="settings-menu-item" id="openAuthorStoryBtn">关于此应用</button>
+                                <button type="button" class="settings-menu-item settings-logout" id="topbarLogoutBtn">退出</button>
+                            </div>
+                        </details>
+                    </div>
+                </div>
+                <div class="topbar-meta-row">
+                    <div class="window-range-hint" id="topbarWindowHint">加载中…</div>
+                </div>
+            </header>
+
+            <!-- 加载进度条与提示 -->
+            <div id="loadingBar" class="loading-progress" hidden>
+                <div class="loading-progress-inner"></div>
+            </div>
+            <div id="loadingSlowHint" class="notice-strip loading-slow-strip" hidden>
+                同步中…
+            </div>
+            <div id="overdueGlobalBanner" class="notice-strip overdue-banner" hidden>
+                <span id="overdueGlobalText">逾期待确认</span>
+                <button type="button" class="x-blue-pill sm" id="goOverdueScheduleBtn">查看补发</button>
+            </div>
+            <div id="workspaceRetryCard" class="x-section-card workspace-retry-card" role="alert" hidden>
+                <div class="workspace-retry-body">
+                    <div class="workspace-retry-title" id="workspaceRetryTitle">数据加载未完成</div>
+                    <p class="section-desc" id="workspaceRetryMessage">网络或数据服务暂时不可用，请重试加载。</p>
+                </div>
+                <button type="button" class="x-blue-pill sm" id="workspaceRetryBtn">立即重试</button>
+            </div>
+
+            <!-- X 原生风格个人主页头部 -->
+            <section class="profile-hero" id="profileHero">
+                <div class="profile-cover" id="profileCover"></div>
+
+                <div class="profile-body">
+                    <div class="profile-avatar-row">
+                        <div class="avatar-circle xl" id="profileAvatar" data-i18n-ignore>X</div>
+                        <div class="profile-cta-group">
+                            <span class="health-score-chip" id="healthScoreChip" data-content-report hidden title="0–100，综合发帖稳定度、回复比、公开互动率">健康 --</span>
+                            <a class="x-outline-pill" id="visitXProfileLink" href="https://x.com" target="_blank" rel="noopener noreferrer">
+                                X 主页 ↗
+                            </a>
+                        </div>
+                    </div>
+
+                    <div class="profile-title-block">
+                        <h1 class="profile-name-line">
+                            <span id="profileDisplayName" data-i18n-ignore>加载中…</span>
+                            <span id="profileVerifiedIcon" class="verified-badge" hidden title="X 蓝标认证">
+                                <svg viewBox="0 0 22 22"><path d="M20.396 11c-.018-.646-.215-1.275-.57-1.816-.354-.54-.852-.972-1.438-1.246.223-.607.27-1.264.14-1.897-.131-.634-.437-1.218-.882-1.687-.47-.445-1.053-.75-1.687-.882-.633-.13-1.29-.083-1.897.14-.273-.587-.704-1.086-1.245-1.44S11.647 1.62 11 1.604c-.646.017-1.273.213-1.813.568s-.969.854-1.24 1.44c-.608-.223-1.267-.272-1.902-.14-.635.13-1.22.436-1.69.882-.445.47-.749 1.055-.878 1.688-.13.633-.08 1.29.144 1.896-.587.274-1.087.705-1.443 1.245-.356.54-.555 1.17-.574 1.817.02.647.218 1.276.574 1.817.356.54.856.972 1.443 1.245-.224.606-.274 1.263-.144 1.896.13.634.433 1.218.877 1.688.47.443 1.054.747 1.687.878.633.132 1.29.084 1.897-.136.274.586.705 1.084 1.246 1.439.54.354 1.17.551 1.816.569.647-.016 1.276-.213 1.817-.567s.972-.854 1.245-1.44c.604.239 1.266.296 1.903.164.636-.132 1.22-.447 1.68-.907.46-.46.776-1.044.908-1.681s.075-1.299-.165-1.903c.586-.274 1.084-.705 1.439-1.246.354-.54.551-1.17.569-1.816zM9.662 14.85l-3.429-3.428 1.293-1.302 2.072 2.072 4.4-4.794 1.347 1.246z"/></svg>
+                            </span>
+                        </h1>
+                        <div class="profile-handle-line" id="profileHandleText" data-i18n-ignore>@username</div>
+                    </div>
+
+                    <p class="profile-bio" id="profileBio" data-i18n-ignore hidden></p>
+
+                    <div class="profile-stats-row">
+                        <div class="stat-inline"><strong id="profileFollowingNum">--</strong> <span>关注</span></div>
+                        <div class="stat-inline"><strong id="profileFollowersNum">--</strong> <span>关注者</span></div>
+                        <div class="stat-inline" data-content-report hidden title="我关注的人当中回关我的比例"><strong id="profileMutualRateNum">--</strong> <span>回关率</span></div>
+                        <div class="stat-inline"><strong id="profileTotalTweetsNum">--</strong> <span>推文</span></div>
+                    </div>
+
+                </div>
+            </section>
+
+            <details class="sync-status" id="syncStatusDetails" data-content-report hidden>
+                <summary><span id="syncStatusSummary" aria-live="polite">数据状态</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></summary>
+                <div class="sync-status-content">
+                    <div class="notice-strip" id="bannerNoticeStrip"></div>
+                    <div class="window-range-hint" id="dailyCacheStatusHint" hidden></div>
+                    <div class="profile-persona" id="profilePersonaTag">--</div>
+                </div>
+            </details>
+
+            <div class="workspace-skeleton" aria-hidden="true">
+                <div class="kpi-grid-4">
+                    <div class="kpi-card skeleton-lines"><i></i><i></i><i></i></div>
+                    <div class="kpi-card skeleton-lines"><i></i><i></i><i></i></div>
+                    <div class="kpi-card skeleton-lines"><i></i><i></i><i></i></div>
+                    <div class="kpi-card skeleton-lines"><i></i><i></i><i></i></div>
+                </div>
+                <div class="skeleton-block"></div>
+            </div>
+
+            <!-- ==================== 模块 1：发帖与回复活跃度看板 ==================== -->
+            <section class="tab-panel active" id="panel-activity">
+                <div class="kpi-grid-4">
+                    <div class="kpi-card" title="原创主推文数量（不含在他人推文下的回复）">
+                        <div class="kpi-label" id="kpiPostsTitle">原创发帖</div>
+                        <div class="kpi-value" id="kpiOriginalPosts">--</div>
+                        <div class="kpi-sub" id="kpiDailyPosts">--</div>
+                    </div>
+                    <div class="kpi-card" title="主动去其他推友评论区互动回复的条数">
+                        <div class="kpi-label" id="kpiRepliesTitle">回复</div>
+                        <div class="kpi-value accent-blue" id="kpiReplies">--</div>
+                        <div class="kpi-sub" id="kpiDailyReplies">--</div>
+                    </div>
+                    <div class="kpi-card" title="回复数 ÷ 原创推文数，参考区间 2–6x">
+                        <div class="kpi-label">回复 / 发帖</div>
+                        <div class="kpi-value accent-green" id="kpiReplyRatio">--</div>
+                        <div class="kpi-sub" id="kpiReplyShare">--</div>
+                    </div>
+                    <div class="kpi-card" title="互动率：(点赞+评论+转推/引用+收藏) ÷ 浏览量">
+                        <div class="kpi-label">互动率</div>
+                        <div class="kpi-value accent-pink" id="kpiAvgEr">--</div>
+                        <div class="kpi-sub" id="kpiAvgViews">--</div>
+                    </div>
+                </div>
+
+                <!-- 窄屏折叠右侧栏时自动显示的轻量分发自检条与本期行动 -->
+                <div class="mobile-algo-strip" id="mobileAlgoHealthStrip">
+                    <span id="mobileAlgoStatusText" role="button" tabindex="0">等待分析</span>
+                    <a href="https://x.com/i/jf/under_the_hood" target="_blank" rel="noopener noreferrer" class="x-outline-pill sm" id="mobileAlgoRefLink">
+                        参考 ↗
+                    </a>
+                </div>
+
+                <div class="x-section-card mobile-ops-card" id="mobileOpsCard" hidden>
+                    <h2 class="section-title">本期行动</h2>
+                    <ul class="action-checklist" id="mobileOpsChecklist"></ul>
+                </div>
+
+                <div class="x-section-card">
+                    <div class="section-head">
+                        <div>
+                            <h2 class="section-title" id="diagnosisSectionTitle">节奏诊断</h2>
+                            <p class="section-desc" id="activityAdviceText">--</p>
+                        </div>
+                        <span class="subtle-tag" id="activeDaysBadge">活跃 --</span>
+                    </div>
+
+                    <div class="mix-bar-wrap">
+                        <div class="mix-bar-track" id="actionMixBar"></div>
+                        <div class="mix-legend" id="actionMixLegend"></div>
+                    </div>
+                </div>
+
+                <div class="x-section-card">
+                    <div class="section-head">
+                        <div>
+                            <h2 class="section-title" id="trendChartTitle">活跃趋势</h2>
+                            <p class="section-desc" id="trendChartSubtitle">--</p>
+                        </div>
+                        <div class="chart-legend-inline">
+                            <span><i class="dot blue"></i>回复</span>
+                            <span><i class="dot white"></i>原创/引用</span>
+                        </div>
+                    </div>
+                    <div class="daily-chart-box" id="dailyTrendChart"></div>
+                </div>
+            </section>
+
+            <!-- ==================== 模块 2：互动（1帖=1次） ==================== -->
+            <section class="tab-panel" id="panel-interactions">
+                <div class="x-section-card no-bottom-pad">
+                    <div class="section-head wrap-gap">
+                        <div>
+                            <h2 class="section-title">互动关系</h2>
+                            <p class="section-desc" id="interactionSummaryDesc">--</p>
+                        </div>
+                        <div class="toolbar-right">
+                            <div class="search-input-wrap">
+                                <input type="search" id="peerSearchInput" class="x-mini-input" placeholder="搜索昵称 / @用户名" aria-label="搜索推友" />
+                                <button type="button" class="search-clear-btn" id="clearPeerSearchBtn" aria-label="清空搜索" title="清空搜索" hidden>×</button>
+                            </div>
+                            <select id="peerSortSelect" class="x-select" aria-label="排序方式">
+                                <option value="intimacy">亲密度</option>
+                                <option value="recent">最近互动</option>
+                                <option value="iOweFirst">待回访</option>
+                                <option value="theyOweFirst">未回我</option>
+                                <option value="outbound">去评多</option>
+                                <option value="inbound">来评多</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="filter-pills-row" id="interactionTypePills">
+                        <button class="pill-chip" data-rel-filter="ALL" id="pillAllPeersBtn" type="button" title="查看全部互动推友">全部</button>
+                        <button class="pill-chip" data-rel-filter="I_OWE" id="pillIOweBtn" type="button" title="TA 来评过我但我没去评 TA，或双方主帖评论差额 > 5 帖且 TA 评我更多">待回访</button>
+                        <button class="pill-chip" data-rel-filter="UNREPLIED_POST" id="pillUnrepliedBtn" type="button" title="别人评论了我，但我还没有回复 TA">待回复</button>
+                        <button class="pill-chip" data-rel-filter="THEY_OWE" id="pillTheyOweBtn" type="button" title="我去评过 TA 但 TA 没来评我，或双方主帖评论差额 > 5 帖且我去评更多">未回访我</button>
+                        <button class="pill-chip active" data-rel-filter="MUTUAL" id="pillMutualBtn" type="button" title="双方均有主帖评论且贴数差额 <= 5 帖">互相评论</button>
+                    </div>
+
+                    <div class="x-user-list" id="peerInteractionList"></div>
+                </div>
+            </section>
+
+            <!-- ==================== 模块 3：关注关系 ==================== -->
+            <section class="tab-panel" id="panel-follow-audit">
+                <div class="x-section-card no-bottom-pad">
+                    <div class="section-head wrap-gap">
+                        <div>
+                            <div class="sub-seg-group" id="followStateTabs">
+                                <button class="seg-tab active" data-fstate="NOT_FOLLOWING_BACK" type="button" title="我关注了 TA，但 TA 未回关我">TA未回关</button>
+                                <button class="seg-tab" data-fstate="FAN_ONLY" type="button" title="TA 关注了我，但我未回关 TA">我未回关</button>
+                                <button class="seg-tab" data-fstate="MUTUAL" type="button" title="双方互相关注">互关</button>
+                            </div>
+                            <p class="section-desc" id="followScopeNote" style="margin-top:8px;"></p>
+                        </div>
+
+                        <div class="toolbar-right">
+                            <div class="search-input-wrap">
+                                <input type="search" id="followFilterInput" class="x-mini-input" placeholder="搜索昵称 / @用户名" aria-label="搜索关注账号" />
+                                <button type="button" class="search-clear-btn" id="clearFollowSearchBtn" aria-label="清空搜索" title="清空搜索" hidden>×</button>
+                            </div>
+                            <select id="followSortSelect" class="x-select" aria-label="关注列表排序">
+                                <option value="recent">最近关注</option>
+                                <option value="intimacy">亲密度</option>
+                                <option value="followers">粉丝数量</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="filter-pills-row" id="unfollowCategoryPills">
+                        <button class="pill-chip active" data-ucall="ALL" type="button">全部</button>
+                        <button class="pill-chip" data-ucall="SUGGEST_CLEAN" id="suggestCleanPillBtn" type="button">建议取关</button>
+                        <button class="pill-chip" data-ucall="ONE_WAY_EFFORT" type="button">互动未回关</button>
+                        <button class="pill-chip" data-ucall="BIG_ACCOUNT" type="button">大V</button>
+                        <button class="pill-chip" data-ucall="WHITELIST" id="whitelistPillBtn" type="button" hidden>已保留</button>
+                    </div>
+
+                    <div id="relationshipContinueControls" class="notice-strip" hidden>
+                        <button type="button" class="x-outline-pill sm" id="continueRelationshipsBtn" title="每次最多核验 100 人，不会修改关注关系">继续核验关系</button>
+                    </div>
+
+                    <div class="x-user-list" id="followAuditList"></div>
+                </div>
+            </section>
+
+            <!-- ==================== 模块 4：私人内容助手与内容诊断 ==================== -->
+            <section class="tab-panel" id="panel-timing">
+                <div class="timing-quick-nav" id="timingQuickNav" hidden aria-label="内容页快捷跳转">
+                    <button type="button" class="pill-chip" data-go="tab:timing|scrollId:contentAssistantShell">内容助手</button>
+                    <button type="button" class="pill-chip" data-go="tab:timing|scrollId:formatCardsGrid">体裁表现</button>
+                    <button type="button" class="pill-chip" data-go="tab:timing|scrollId:algoPoolSection">曝光分布</button>
+                    <button type="button" class="pill-chip" data-go="tab:timing|focusDraft:1">草稿体检</button>
+                </div>
+                <div class="x-section-card content-assistant-shell" id="contentAssistantShell" hidden>
+                    <div class="content-assistant-head">
+                        <div class="assistant-view-tabs" role="tablist" aria-label="内容助手视图">
+                            <button type="button" class="pill-chip active" data-assistant-view="assistant" role="tab" aria-selected="true">选题与稿件</button>
+                            <button type="button" class="pill-chip" data-assistant-view="materials" role="tab" aria-selected="false">原始素材</button>
+                            <button type="button" class="pill-chip" data-assistant-view="review" role="tab" aria-selected="false">复盘筛选</button>
+                            <button type="button" class="pill-chip" data-assistant-view="monitor" role="tab" aria-selected="false">监听</button>
+                            <button type="button" class="pill-chip" data-assistant-view="settings" role="tab" aria-selected="false">设置</button>
+                        </div>
+                        <div class="assistant-head-actions">
+                            <span class="assistant-status-dot" id="contentAssistantStatus" role="status">正在读取…</span>
+                            <button type="button" class="x-outline-pill sm" id="refreshContentAssistantBtn">刷新</button>
+                        </div>
+                    </div>
+                    <p class="inline-feedback is-error" id="contentAssistantError" role="alert" hidden></p>
+                    <div id="assistantGenerationNotice" class="assistant-generation-notice" role="status" hidden></div>
+
+                    <div class="assistant-creation-toolbar" id="assistantCreationToolbar">
+                        <form class="assistant-link-research-bar" id="assistantLinkResearchForm">
+                            <input id="assistantLinkResearchInput" class="assistant-link-input" type="text" maxlength="1000" placeholder="粘贴网页、X 帖子或 PDF 链接" aria-label="粘贴链接调研生成推文" autocomplete="off" />
+                            <button type="button" class="x-outline-pill sm" id="assistantLinkFastBtn">直读成稿</button>
+                            <button type="submit" class="x-blue-pill sm" id="assistantLinkResearchBtn">调研生成</button>
+                        </form>
+                        <details class="assistant-creation-settings">
+                            <summary>写作设置</summary>
+                            <div class="assistant-creation-options">
+                                <div class="assistant-skill-bar" id="assistantSkillBar" role="group" aria-label="预置爆款体裁"></div>
+                                <select id="assistantGenTargetSelect" class="x-select assistant-gen-select" aria-label="本次内容生成模型" data-i18n-ignore>
+                                    <optgroup label="ChatGPT 订阅额度（PI Agent）">
+                                        <option value="chatgpt|gpt-6.2-astra" selected>ChatGPT 订阅 · gpt-6.2-astra</option>
+                                        <option value="chatgpt|gpt-6.2-sol">ChatGPT 订阅 · gpt-6.2-sol</option>
+                                        <option value="chatgpt|gpt-6.1-terra">ChatGPT 订阅 · gpt-6.1-terra</option>
+                                        <option value="chatgpt|gpt-6-luna">ChatGPT 订阅 · gpt-6-luna</option>
+                                    </optgroup>
+                                    <optgroup label="OpenAI API（官方）">
+                                        <option value="openai|gpt-6.2-sol">OpenAI API · gpt-6.2-sol</option>
+                                        <option value="openai|gpt-6.2-astra">OpenAI API · gpt-6.2-astra</option>
+                                        <option value="openai|gpt-6.1-terra">OpenAI API · gpt-6.1-terra</option>
+                                        <option value="openai|gpt-6.1-sol">OpenAI API · gpt-6.1-sol</option>
+                                        <option value="openai|gpt-6-luna">OpenAI API · gpt-6-luna</option>
+                                        <option value="openai|gpt-5.4">OpenAI API · gpt-5.4</option>
+                                    </optgroup>
+                                    <optgroup label="Google Gemini API">
+                                        <option value="google|gemini-4-neon">Gemini API · gemini-4-neon</option>
+                                        <option value="google|gemini-4-carbon">Gemini API · gemini-4-carbon</option>
+                                        <option value="google|gemini-4-argon">Gemini API · gemini-4-argon</option>
+                                        <option value="google|gemini-4-hydrogen">Gemini API · gemini-4-hydrogen</option>
+                                    </optgroup>
+                                    <optgroup label="MiniMax / DeepSeek API">
+                                        <option value="minimax|MiniMax-M2.7">MiniMax API · MiniMax-M2.7</option>
+                                        <option value="deepseek|deepseek-chat">DeepSeek API · deepseek-chat</option>
+                                        <option value="deepseek|deepseek-reasoner">DeepSeek API · deepseek-reasoner</option>
+                                    </optgroup>
+                                </select>
+                                <select id="assistantGenEffortSelect" class="x-select assistant-effort-select" aria-label="本次内容生成推理强度" data-i18n-ignore>
+                                    <option value="">默认强度</option>
+                                    <option value="minimal">极速 minimal</option>
+                                    <option value="low">低强度 low</option>
+                                    <option value="medium" selected>中强度 medium</option>
+                                    <option value="high">高强度 high</option>
+                                    <option value="xhigh">极高强度 xhigh</option>
+                                    <option value="none">关闭推理 none</option>
+                                </select>
+                                <input id="assistantCreationAngleInput" class="assistant-angle-input" type="text" maxlength="240" placeholder="补充切入角度或核心判断" aria-label="成稿切入角度" autocomplete="off" />
+                            </div>
+                        </details>
+                    </div>
+
+                    <div id="contentAssistantView">
+                        <div id="assistantOverviewPublishAuthBar" class="assistant-pi-bar" hidden></div>
+                        <div class="assistant-summary-grid" id="contentAssistantSummary"></div>
+                        <div class="assistant-filter-row assistant-topic-filters">
+                            <div class="assistant-search-field">
+                                <input id="assistantTopicSearch" type="search" placeholder="搜索标题、摘要或 @作者" aria-label="搜索选题" autocomplete="off" />
+                            </div>
+                            <button type="button" class="link-inline-btn" id="assistantClearFilters" hidden>清除筛选</button>
+                            <div class="assistant-pager" aria-label="选题分页">
+                                <button type="button" class="x-outline-pill sm" id="assistantTopicPrevBtn">上一页</button>
+                                <span id="assistantTopicPageLabel">第 1 页</span>
+                                <button type="button" class="x-outline-pill sm" id="assistantTopicNextBtn">下一页</button>
+                            </div>
+                            <details class="assistant-more-filters" id="assistantMoreFilters">
+                                <summary>筛选与排序</summary>
+                                <div class="assistant-more-filters-body">
+                                    <select id="assistantTopicStatus" class="x-select" aria-label="选题状态">
+                                        <option value="">全部状态</option>
+                                        <option value="RECOMMENDED">高分推荐</option>
+                                        <option value="NEEDS_CONFIRMATION">待确认</option>
+                                        <option value="DRAFTED">已有初稿</option>
+                                        <option value="SCORED">已评分</option>
+                                        <option value="PENDING">待评分</option>
+                                    </select>
+                                    <select id="assistantTopicAuthor" class="x-select" aria-label="选题作者">
+                                        <option value="">全部作者</option>
+                                    </select>
+                                    <div class="assistant-search-field compact">
+                                        <input id="assistantTopicTag" type="search" placeholder="#标签" aria-label="主题标签" autocomplete="off" />
+                                    </div>
+                                    <select id="assistantTopicSort" class="x-select" aria-label="选题排序">
+                                        <option value="score">按综合分</option>
+                                        <option value="published">按发布时间</option>
+                                        <option value="updated">按最新更新</option>
+                                        <option value="value">按选题价值</option>
+                                        <option value="reach">按传播潜力</option>
+                                    </select>
+                                </div>
+                                <div class="assistant-tag-chips" id="assistantTopicTagChips" hidden></div>
+                            </details>
+                        </div>
+                        <div class="assistant-workspace">
+                            <div class="assistant-topic-list" id="assistantTopicList"></div>
+                            <div class="assistant-reading-pane" id="assistantReadingPane">
+                                <button type="button" id="assistantBackToTopics" class="link-inline-btn">返回选题</button>
+                                <div class="assistant-detail" id="assistantTopicDetail">
+                                    <div class="assistant-empty">选择一个选题查看来源、研究和稿件。</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div id="contentMaterialsView" hidden>
+                        <div class="assistant-filter-row">
+                            <div class="assistant-search-field">
+                                <input id="assistantMaterialSearch" type="search" placeholder="搜索正文、引用或 @作者" aria-label="搜索素材" autocomplete="off" />
+                            </div>
+                            <select id="assistantMaterialAuthor" class="x-select" aria-label="素材作者">
+                                <option value="">全部作者</option>
+                            </select>
+                            <select id="assistantMaterialStatus" class="x-select" aria-label="文字状态">
+                                <option value="">全部状态</option>
+                                <option value="HIGH_SIGNAL">高潜长文/引用</option>
+                                <option value="TEXT_ONLY">原创/引用正文</option>
+                                <option value="ARTICLE_FULL">文章全文</option>
+                                <option value="ARTICLE_PREVIEW">文章预览</option>
+                                <option value="QUOTE_TEXT_MISSING">引用不可读</option>
+                                <option value="MEDIA_ONLY">仅媒体</option>
+                            </select>
+                            <select id="assistantMaterialSort" class="x-select" aria-label="素材排序">
+                                <option value="published">按发布时间</option>
+                                <option value="engagement">按原帖热度</option>
+                                <option value="updated">按最近采集</option>
+                            </select>
+                            <div class="assistant-pager" aria-label="原始素材分页">
+                                <button type="button" class="x-outline-pill sm" id="assistantMaterialPrevBtn">上一页</button>
+                                <span id="assistantMaterialPageLabel">第 1 页</span>
+                                <button type="button" class="x-outline-pill sm" id="assistantMaterialNextBtn">下一页</button>
+                            </div>
+                        </div>
+                        <div class="assistant-materials-feed" id="assistantMaterialsList"></div>
+                    </div>
+
+                    <div id="contentReviewView" hidden>
+                        <div class="assistant-filter-row">
+                            <div class="assistant-search-field">
+                                <input id="assistantReviewTag" type="search" placeholder="#领域或主题标签" aria-label="筛选领域标签" autocomplete="off" />
+                            </div>
+                            <select id="assistantReviewScoreBand" class="x-select" aria-label="评分区间">
+                                <option value="">全部评分</option>
+                                <option value="80-100">80–100 高分</option>
+                                <option value="60-79">60–79 中分</option>
+                                <option value="0-59">0–59 低分</option>
+                            </select>
+                            <select id="assistantReviewDraftVersion" class="x-select" aria-label="稿件版本">
+                                <option value="">全部版本</option>
+                                <option value="initial">v1 初稿</option>
+                                <option value="revised">v2+ 修改稿</option>
+                            </select>
+                            <select id="assistantReviewSkill" class="x-select" aria-label="爆款体裁">
+                                <option value="">全部体裁</option>
+                                <option value="BREAKING_FLASH">突发快评</option>
+                                <option value="DEEP_BREAKDOWN">深度拆解</option>
+                                <option value="SHARP_OPINION">犀利观点</option>
+                                <option value="ACTIONABLE_LIST">干货清单</option>
+                            </select>
+                        </div>
+                        <div class="assistant-tag-chips" id="assistantReviewTagChips" hidden></div>
+                        <div id="assistantReviewList" class="assistant-review-panel"></div>
+                    </div>
+
+                    <div id="contentMonitorView" hidden>
+                        <div class="assistant-monitor-grid">
+                            <section class="assistant-pane">
+                                <div class="assistant-pane-head">
+                                    <h3>监听作者</h3>
+                                </div>
+                                <form id="assistantAddSourceForm" class="assistant-inline-form">
+                                    <input id="assistantSourceInput" type="text" placeholder="@用户名或主页链接（支持多个）" aria-label="添加监听作者" autocomplete="off" />
+                                    <select id="assistantSourceTier" class="x-select assistant-tier-select" aria-label="采集档位">
+                                        <option value="1">1 分钟</option>
+                                        <option value="5" selected>5 分钟</option>
+                                        <option value="30">30 分钟</option>
+                                    </select>
+                                    <button type="submit" class="x-blue-pill sm">添加</button>
+                                </form>
+                                <div id="assistantPublishAuthBar" class="assistant-pi-bar" hidden></div>
+                                <div id="assistantPiAgentBar" class="assistant-pi-bar" hidden></div>
+                                <div id="assistantSuggestedPeers" class="assistant-suggested-peers" hidden></div>
+                                <p id="assistantRewriteStatus" class="section-desc" hidden></p>
+                                <div id="assistantSourcesList" class="assistant-source-list"></div>
+                                <div id="assistantAutoRepostFeed" class="assistant-autorepost-feed" hidden></div>
+                            </section>
+                            <section class="assistant-pane" aria-describedby="assistantHistoryScope">
+                                <div class="assistant-pane-head"><h3>存储与历史</h3></div>
+                                <p class="section-desc" id="assistantHistoryScope">仅作者账号有长期历史归档。普通账号保留近 30 天数据。</p>
+                                <div id="assistantStorageStatus" class="assistant-storage-status"></div>
+                                <div id="assistantBudgetStatus" class="assistant-storage-status"></div>
+                                <div id="assistantHistoryStatus" class="assistant-history-status"></div>
+                            </section>
+                        </div>
+                    </div>
+
+                    <div id="contentSettingsView" hidden>
+                        <div class="assistant-settings-layout">
+                            <div class="assistant-settings-main">
+                                <form id="assistantSettingsForm" class="assistant-settings-form is-sectioned">
+                                    <section class="assistant-pane assistant-settings-section">
+                                        <div class="assistant-pane-head"><h3>运行</h3></div>
+                                        <div class="assistant-settings-toggles">
+                                            <label class="assistant-setting-toggle"><input id="assistantEnabled" type="checkbox" /><span>启用内容助手</span></label>
+                                            <label class="assistant-setting-toggle"><input id="assistantCollectionEnabled" type="checkbox" /><span>自动采集</span></label>
+                                            <label class="assistant-setting-toggle"><input id="assistantModelEnabled" type="checkbox" /><span>模型处理</span></label>
+                                        </div>
+                                        <div class="assistant-advanced-grid">
+                                            <label><span>采集间隔</span><input id="assistantInterval" type="number" min="1" max="1440" inputmode="numeric" /><em>分钟</em></label>
+                                            <label><span>综合推荐线</span><input id="assistantThreshold" type="number" min="0" max="100" inputmode="numeric" /></label>
+                                            <label><span>价值权重</span><input id="assistantValueWeight" type="number" min="0" max="100" step="1" inputmode="numeric" /><em>%</em></label>
+                                        </div>
+                                    </section>
+                                    <section class="assistant-pane assistant-settings-section">
+                                        <div class="assistant-pane-head"><h3>模型</h3></div>
+                                        <div class="assistant-stage-routes" id="assistantStageRouteBox">
+                                            <div class="assistant-stage-route-row is-model-pick">
+                                                <span class="assistant-stage-route-tag">内容生成</span>
+                                                <select id="assistantGenerationProvider" class="x-select" aria-label="内容生成模型渠道" data-i18n-ignore>
+                                                    <option value="chatgpt">ChatGPT 订阅 · PI Agent</option>
+                                                    <option value="openai">OpenAI API（官方）</option>
+                                                    <option value="google">Google Gemini API</option>
+                                                    <option value="minimax">MiniMax API</option>
+                                                    <option value="deepseek">DeepSeek API</option>
+                                                </select>
+                                                <select id="assistantGenerationModelSelect" class="x-select" aria-label="内容生成具体模型" data-i18n-ignore>
+                                                    <option value="gpt-6.2-astra" selected>gpt-6.2-astra</option>
+                                                    <option value="gpt-6.2-sol">gpt-6.2-sol</option>
+                                                    <option value="gpt-6.1-terra">gpt-6.1-terra</option>
+                                                    <option value="gpt-6-luna">gpt-6-luna</option>
+                                                    <option value="__custom__">自定义模型…</option>
+                                                </select>
+                                                <select id="assistantGenerationEffortSelect" class="x-select" aria-label="内容生成推理强度" data-i18n-ignore>
+                                                    <option value="">默认强度</option>
+                                                    <option value="minimal">极速 minimal</option>
+                                                    <option value="low">低强度 low</option>
+                                                    <option value="medium" selected>中强度 medium</option>
+                                                    <option value="high">高强度 high</option>
+                                                    <option value="xhigh">极高强度 xhigh</option>
+                                                    <option value="none">关闭推理 none</option>
+                                                </select>
+                                                <input id="assistantGenerationModel" type="text" value="gpt-6.2-astra medium" placeholder="自定义模型 ID" aria-label="内容生成自定义模型" data-i18n-ignore autocomplete="off" hidden />
+                                            </div>
+                                            <div class="assistant-stage-route-row is-model-pick">
+                                                <span class="assistant-stage-route-tag">转发引用</span>
+                                                <select id="assistantRepostProvider" class="x-select" aria-label="转发引用模型渠道" data-i18n-ignore>
+                                                    <option value="chatgpt">ChatGPT 订阅 · PI Agent</option>
+                                                    <option value="openai">OpenAI API（官方）</option>
+                                                    <option value="google">Google Gemini API</option>
+                                                    <option value="minimax">MiniMax API</option>
+                                                    <option value="deepseek">DeepSeek API</option>
+                                                </select>
+                                                <select id="assistantRepostModelSelect" class="x-select" aria-label="转发引用具体模型" data-i18n-ignore>
+                                                    <option value="gpt-6.2-astra" selected>gpt-6.2-astra</option>
+                                                    <option value="gpt-6.2-sol">gpt-6.2-sol</option>
+                                                    <option value="gpt-6.1-terra">gpt-6.1-terra</option>
+                                                    <option value="gpt-6-luna">gpt-6-luna</option>
+                                                    <option value="__custom__">自定义模型…</option>
+                                                </select>
+                                                <select id="assistantRepostEffortSelect" class="x-select" aria-label="转发引用推理强度" data-i18n-ignore>
+                                                    <option value="">默认强度</option>
+                                                    <option value="minimal">极速 minimal</option>
+                                                    <option value="low">低强度 low</option>
+                                                    <option value="medium" selected>中强度 medium</option>
+                                                    <option value="high">高强度 high</option>
+                                                    <option value="xhigh">极高强度 xhigh</option>
+                                                    <option value="none">关闭推理 none</option>
+                                                </select>
+                                                <input id="assistantRepostModel" type="text" value="gpt-6.2-astra medium" placeholder="自定义模型 ID" aria-label="转发引用自定义模型" data-i18n-ignore autocomplete="off" hidden />
+                                            </div>
+                                            <div class="assistant-stage-route-row is-single-key">
+                                                <span class="assistant-stage-route-tag">素材采集 · MiniMax</span>
+                                                <input id="assistantCollectionModel" type="text" value="MiniMax-M2.7" placeholder="MiniMax-M2.7" aria-label="素材采集 MiniMax 模型" data-i18n-ignore autocomplete="off" />
+                                            </div>
+                                            <div class="assistant-stage-route-row is-single-key">
+                                                <span class="assistant-stage-route-tag">资料搜索 · DeepSeek</span>
+                                                <input id="assistantSearchModel" type="text" value="deepseek-chat" placeholder="deepseek-chat" aria-label="资料搜索 DeepSeek 模型" data-i18n-ignore autocomplete="off" />
+                                            </div>
+                                        </div>
+                                    </section>
+                                    <section class="assistant-pane assistant-settings-section">
+                                        <div class="assistant-pane-head"><h3>API Key</h3></div>
+                                        <div class="assistant-advanced-grid">
+                                            <label><span>OpenAI</span><input id="assistantOpenaiApiKey" type="password" placeholder="OPENAI_API_KEY" aria-label="OpenAI API Key" data-i18n-ignore autocomplete="new-password" /></label>
+                                            <label><span>Gemini</span><input id="assistantGoogleApiKey" type="password" placeholder="GEMINI_API_KEY" aria-label="Google Gemini API Key" data-i18n-ignore autocomplete="new-password" /></label>
+                                            <label><span>MiniMax</span><input id="assistantMinimaxApiKey" type="password" placeholder="MINIMAX_API_KEY" aria-label="MiniMax API Key" data-i18n-ignore autocomplete="new-password" /></label>
+                                            <label><span>DeepSeek</span><input id="assistantDeepseekApiKey" type="password" placeholder="DEEPSEEK_API_KEY" aria-label="DeepSeek API Key" data-i18n-ignore autocomplete="new-password" /></label>
+                                        </div>
+                                    </section>
+                                    <details id="assistantAdvancedSettings" class="assistant-advanced-settings">
+                                        <summary>高级参数</summary>
+                                        <label><span>默认通道</span><select id="assistantProvider" class="x-select"><option value="chatgpt" data-i18n-ignore>ChatGPT OAuth</option><option value="openai" data-i18n-ignore>OpenAI API</option><option value="google" data-i18n-ignore>Google Gemini API</option><option value="deepseek" data-i18n-ignore>DeepSeek</option><option value="minimax" data-i18n-ignore>MiniMax</option><option value="commandcode" data-i18n-ignore>CommandCode</option></select></label>
+                                        <div class="assistant-preset-bar">
+                                            <span id="assistantProviderHint" class="assistant-provider-hint"></span>
+                                            <button type="button" class="x-outline-pill sm" id="applyAssistantPresetBtn">填入推荐值</button>
+                                        </div>
+                                        <div class="assistant-advanced-grid">
+                                            <label><span>默认模型</span><input id="assistantModel" type="text" autocomplete="off" /></label>
+                                            <label><span>默认协议</span><select id="assistantProtocol" class="x-select"><option value="RESPONSES">Responses</option><option value="CHAT_COMPLETIONS">Chat Completions</option><option value="MESSAGES">Messages</option></select></label>
+                                            <label><span>默认上下文</span><input id="assistantContextTokens" type="number" min="0" max="10000000" step="1" inputmode="numeric" /><em>token</em></label>
+                                            <label><span>研究模型</span><input id="assistantResearchModel" type="text" autocomplete="off" /></label>
+                                            <label><span>研究协议</span><select id="assistantResearchProtocol" class="x-select"><option value="RESPONSES">Responses</option><option value="CHAT_COMPLETIONS">Chat Completions</option><option value="MESSAGES">Messages</option></select></label>
+                                            <label><span>研究上下文</span><input id="assistantResearchContextTokens" type="number" min="0" max="10000000" step="1" inputmode="numeric" /><em>token</em></label>
+                                        </div>
+                                    </details>
+                                    <div class="assistant-form-actions assistant-settings-savebar">
+                                        <button type="button" class="x-outline-pill sm" id="verifyAssistantCapabilityBtn">验证</button>
+                                        <button type="submit" class="x-blue-pill sm">保存</button>
+                                    </div>
+                                </form>
+                                <div id="assistantCapabilityStatus" class="assistant-capabilities"></div>
+                            </div>
+                            <section class="assistant-pane">
+                                <div class="assistant-pane-head">
+                                    <div><h3>写作风格</h3><p id="assistantStyleMeta">尚未提炼</p></div>
+                                    <button type="button" class="x-outline-pill sm" id="refreshAssistantStyleBtn">重新提炼</button>
+                                </div>
+                                <div class="assistant-editor-group">
+                                    <textarea id="assistantStyleRevisionInput" rows="3" placeholder="风格概括…" aria-label="修订风格概括"></textarea>
+                                    <div class="assistant-editor-foot">
+                                        <button type="button" class="x-outline-pill sm" id="saveAssistantStyleBtn">保存风格</button>
+                                    </div>
+                                </div>
+                                <div id="assistantStyleProfile" class="assistant-style-profile" hidden></div>
+                                <div class="assistant-editor-group">
+                                    <textarea id="assistantPreferencesInput" rows="3" placeholder="固定偏好（如：不用表情、结论先行）" aria-label="固定写作偏好"></textarea>
+                                    <div class="assistant-editor-foot">
+                                        <button type="button" class="x-outline-pill sm" id="resetAssistantPreferencesBtn">重置</button>
+                                        <button type="button" class="x-blue-pill sm" id="saveAssistantPreferencesBtn">保存偏好</button>
+                                    </div>
+                                </div>
+                                <div class="assistant-editor-group">
+                                    <label class="assistant-setting-toggle"><input id="assistantPostPolishEnabled" type="checkbox" checked /><span>初稿生成后再过一遍我的提示词二次改写</span></label>
+                                    <textarea id="assistantPostPolishPrompt" rows="4" maxlength="3000" placeholder="输入初稿生成后的二次改写提示词…" aria-label="二次改写提示词"></textarea>
+                                    <div class="assistant-editor-foot">
+                                        <button type="button" class="x-outline-pill sm" id="resetAssistantPolishPromptBtn">恢复默认</button>
+                                        <button type="button" class="x-blue-pill sm" id="saveAssistantPolishPromptBtn">保存改写提示词</button>
+                                    </div>
+                                </div>
+                            </section>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="x-section-card" id="contentAssistantAccessNotice" hidden>
+                    <h2 class="section-title">内容助手</h2>
+                    <p class="section-desc" id="contentAssistantAccessDesc">此私人功能仅向已验证的作者账号开放。</p>
+                </div>
+
+                <div class="x-section-card" data-content-report hidden>
+                    <div class="section-head">
+                        <h2 class="section-title">体裁表现</h2>
+                    </div>
+                    <div class="format-cards-grid" id="formatCardsGrid"></div>
+                </div>
+
+                <div class="x-section-card" id="algoPoolSection" data-content-report hidden>
+                    <div class="section-head wrap-gap">
+                        <div class="algo-head-title-wrap">
+                            <h2 class="section-title">曝光分布与优化建议</h2>
+                            <span class="algo-version-badge" id="algoProfileVersionBadge" hidden>自定义参数</span>
+                        </div>
+                        <button type="button" class="link-inline-btn algo-config-toggle" id="toggleAlgoConfigBtn" aria-expanded="false" aria-controls="algoConfigDrawer">
+                            参数配置 ▾
+                        </button>
+                    </div>
+                    <div class="algo-config-drawer" id="algoConfigDrawer" hidden>
+                        <div class="algo-config-meta" id="algoConfigMetaLine">当前规则来源：内置基线</div>
+                        <div class="algo-changelog-list" id="algoChangelogList"></div>
+                        <details class="algo-advanced-json" id="algoAdvancedJsonDetails">
+                            <summary>JSON 规则</summary>
+                            <div class="algo-advanced-json-body">
+                                <textarea id="algoProfileJsonInput" class="algo-json-editor" rows="10" spellcheck="false" aria-label="X 算法规则 JSON 配置"></textarea>
+                                <div class="algo-config-actions" id="algoConfigActionRow">
+                                    <button type="button" class="algo-action-btn" id="reloadAlgoProfileBtn">从磁盘重载</button>
+                                    <button type="button" class="algo-action-btn" id="resetAlgoProfileBtn">还原内置基线</button>
+                                    <button type="button" class="algo-action-btn primary" id="saveAlgoProfileBtn">保存并热生效</button>
+                                </div>
+                            </div>
+                        </details>
+                    </div>
+                    <div class="format-cards-grid" id="algoReachPoolsGrid"></div>
+                    <div class="algo-calibration-panel" id="algoCalibrationPanel" hidden></div>
+                    <div class="algo-ops-playbook" id="algoOpsPlaybookList" hidden></div>
+                    <div class="algo-plain-tips" id="algoPlainTipsBox" hidden></div>
+                </div>
+
+                <div class="x-section-card" id="prePostSimulatorCard" data-content-report hidden>
+                    <div class="section-head wrap-gap">
+                        <div>
+                            <div class="draft-head-title-row">
+                                <h2 class="section-title">草稿体检</h2>
+                                <span class="draft-live-score-pill" id="draftLiveScorePill" hidden></span>
+                            </div>
+                            <p class="section-desc" id="draftLiveTimingHint" hidden></p>
+                        </div>
+                        <div class="draft-toggles-group">
+                            <label class="draft-media-toggle" title="附带图片或视频（视频满 10 秒计入有效观看）">
+                                <input type="checkbox" id="draftHasMediaCheck" />
+                                <span>配图/视频</span>
+                            </label>
+                            <label class="draft-media-toggle" title="多条串推或长推文">
+                                <input type="checkbox" id="draftIsThreadCheck" />
+                                <span>长文/串推</span>
+                            </label>
+                        </div>
+                    </div>
+                    <div class="draft-undo-bar" id="draftUndoBar" hidden>
+                        <span id="draftUndoText">已载入代表推文</span>
+                        <button type="button" class="x-outline-pill sm" id="restoreDraftUndoBtn">恢复刚才草稿</button>
+                    </div>
+                    <textarea
+                        id="draftSimulatorInput"
+                        class="draft-textarea"
+                        rows="3"
+                        placeholder="输入草稿，查看发布建议…"
+                        aria-label="草稿正文"
+                    ></textarea>
+                    <div id="draftSimulatorResult" class="draft-result-box" hidden></div>
+                </div>
+
+                <div class="x-section-card no-bottom-pad" data-content-report hidden>
+                    <div class="section-head top-posts-head">
+                        <h2 class="section-title" id="topPostsTitle">代表推文</h2>
+                        <select id="topPostSortSelect" class="x-select" aria-label="代表推文排序维度">
+                            <option value="composite">综合排序</option>
+                            <option value="algoScore">互动质量</option>
+                            <option value="views">浏览量</option>
+                            <option value="er">互动率</option>
+                            <option value="bookmarks">收藏</option>
+                            <option value="replies">评论</option>
+                        </select>
+                    </div>
+                    <div class="filter-pills-row" id="topPostFormatPills">
+                        <button class="pill-chip active" data-tformat="ALL" type="button">全部</button>
+                        <button class="pill-chip" data-tformat="TEXT" type="button">纯文本</button>
+                        <button class="pill-chip" data-tformat="MEDIA" type="button">图文/视频</button>
+                        <button class="pill-chip" data-tformat="THREAD" type="button">长推</button>
+                    </div>
+                    <div class="tweet-feed-list" id="topTweetsList"></div>
+                </div>
+            </section>
+
+            <!-- ==================== 模块 5：战报卡与核心铁粉 ==================== -->
+            <section class="tab-panel" id="panel-circle">
+                <div class="x-section-card">
+                    <div class="section-head wrap-gap">
+                        <h2 class="section-title" id="shareCardSectionTitle">运营战报卡</h2>
+                        <div class="share-btn-row">
+                            <button type="button" class="x-outline-pill sm" id="toggleSharePrivacyBtn" title="切换展示回关率或周期总浏览">
+                                隐藏回关率
+                            </button>
+                            <button type="button" class="x-outline-pill sm" id="downloadCardPngBtn">下载图片</button>
+                            <button type="button" class="x-outline-pill sm" id="copyShareTextBtn">复制文案</button>
+                            <button type="button" class="x-outline-pill sm" id="scheduleShareCardBtn" data-paid-entry hidden>定时发布</button>
+                            <a class="x-blue-pill sm" id="postToXIntentLink" href="https://x.com/intent/tweet" target="_blank" rel="noopener noreferrer">
+                                发布文案 ↗
+                            </a>
+                        </div>
+                    </div>
+
+                    <div class="share-canvas-preview-wrap">
+                        <canvas id="shareCardCanvas" width="1080" height="600" class="share-canvas"></canvas>
+                    </div>
+                </div>
+
+                <div class="x-section-card">
+                    <div class="section-head">
+                        <h2 class="section-title">核心铁粉</h2>
+                    </div>
+                    <div class="circle-cards-grid" id="coreFansGrid"></div>
+                </div>
+                <div class="x-section-card">
+                    <div class="section-head">
+                        <h2 class="section-title">互暖伙伴</h2>
+                    </div>
+                    <div class="circle-cards-grid" id="activeMutualsGrid"></div>
+                </div>
+                <div class="x-section-card">
+                    <div class="section-head">
+                        <h2 class="section-title">待回访固粉</h2>
+                    </div>
+                    <div class="circle-cards-grid" id="needWarmupPeersGrid"></div>
+                </div>
+            </section>
+
+            <!-- ==================== 模块 6：图文定时发布与逾期二次确认 ==================== -->
+            <section class="tab-panel" id="panel-schedule">
+                <div class="x-section-card schedule-lock-card" id="scheduleEligibilityCard" aria-describedby="scheduleEligibilityDesc" hidden>
+                    <div class="section-head wrap-gap">
+                        <div>
+                            <h2 class="section-title">定时发布</h2>
+                            <p class="section-desc" id="scheduleEligibilityDesc">定时发布仅向已验证的作者账号开放。</p>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="x-section-card schedule-reauth-card" id="scheduleWriteAuthCard" hidden>
+                    <div class="section-head wrap-gap">
+                        <div>
+                            <h2 class="section-title" id="scheduleWriteAuthTitle">需开启发推授权</h2>
+                            <p class="section-desc" id="scheduleWriteAuthDesc">单独授予发推、传图与自动续期权限。</p>
+                            <p id="schedulePublishAuthError" class="inline-feedback is-error" role="alert" hidden></p>
+                        </div>
+                        <button type="button" class="x-blue-pill sm" id="triggerPublishAuthBtn">去授权</button>
+                    </div>
+                </div>
+
+                <div class="x-section-card" id="scheduleComposeCard">
+                    <div class="section-head wrap-gap">
+                        <h2 class="section-title">新建定时推文</h2>
+                        <div class="toolbar-right">
+                            <button type="button" class="x-outline-pill sm" id="reauthorizePublishBtn" hidden>重新授权</button>
+                            <button type="button" class="x-outline-pill sm" id="alignScheduleGapBtn" hidden>间隔 1 小时</button>
+                            <button type="button" class="x-outline-pill sm" id="addScheduleDraftItemBtn">添加推文</button>
+                        </div>
+                    </div>
+
+                    <div id="scheduleDraftItemsList" class="schedule-draft-stack"></div>
+                    <input type="file" id="scheduleMediaFileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+
+                    <div class="schedule-timing-context" id="scheduleTimingContext" aria-live="polite"></div>
+                    <div class="schedule-quick-chips" id="scheduleQuickSlotChips"></div>
+
+                    <p id="scheduleComposeError" class="inline-feedback is-error" role="alert" hidden></p>
+                    <div class="schedule-compose-toolbar">
+                        <div class="schedule-compose-left">
+                            <button type="button" class="x-outline-pill sm" id="clearScheduleDraftBtn">清空草稿</button>
+                        </div>
+                        <div class="schedule-compose-right">
+                            <button type="button" class="x-blue-pill sm" id="createScheduleBtn">加入定时队列</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="x-section-card no-bottom-pad">
+                    <div class="section-head schedule-queue-head">
+                        <h2 class="section-title">定时队列</h2>
+                        <div class="schedule-queue-actions">
+                            <button type="button" class="x-blue-pill sm" id="batchConfirmOverdueBtn" hidden>批量补发</button>
+                            <button type="button" class="x-outline-pill sm" id="refreshScheduleListBtn">刷新</button>
+                        </div>
+                    </div>
+
+                    <p id="scheduleQueueFeedback" class="inline-feedback" role="status" aria-live="polite" hidden></p>
+                    <div class="filter-pills-row" id="scheduleStatusFilterPills">
+                        <button class="pill-chip active" data-sfilter="ALL" type="button">全部</button>
+                        <button class="pill-chip" data-sfilter="ACTION_NEEDED" type="button">待处理</button>
+                        <button class="pill-chip" data-sfilter="SCHEDULED" type="button">待发布</button>
+                        <button class="pill-chip" data-sfilter="PUBLISHED" type="button">已发布</button>
+                    </div>
+
+                    <div id="scheduledTweetsList" class="schedule-job-list"></div>
+                </div>
+            </section>
+        </div>
+    </main>
+
+    <!-- 右侧边栏 -->
+    <aside class="right-rail">
+        <!-- 已登录后的实时行动栏 -->
+        <div class="right-rail-sticky" id="authenticatedRightRail" hidden>
+            <div class="side-widget algo-health-widget" id="sideAlgoHealthWidget">
+                <div class="widget-head-inline">
+                    <h3 class="widget-title">曝光状态</h3>
+                    <button type="button" class="algo-ver-mini-btn" id="sideAlgoVerBtn" data-go="tab:timing|openAlgoConfig:1" title="查看或调整参数">参数</button>
+                </div>
+                <div class="algo-status-banner" id="sideAlgoStatusBanner">等待分析</div>
+                <p class="algo-side-summary" id="sideAlgoSummaryText" hidden></p>
+                <div class="side-funnel-metrics">
+                    <div class="funnel-row" title="单帖浏览量超过粉丝数的比例">
+                        <span>破圈占比</span><strong id="sideOonRateVal">0%</strong>
+                    </div>
+                    <div class="funnel-row" title="相邻主推发布间隔">
+                        <span>发帖间隔</span><strong id="sideRapidFireVal">正常</strong>
+                    </div>
+                    <div class="funnel-row" title="含外链推文与纯原生推文浏览对比">
+                        <span>外链影响</span><strong id="sideExtLinkVal">正常</strong>
+                    </div>
+                </div>
+                <a class="x-outline-pill sm full-w" id="underTheHoodBtn" href="https://x.com/i/jf/under_the_hood" target="_blank" rel="noopener noreferrer">
+                    X 官方状态自检 ↗
+                </a>
+            </div>
+
+            <div class="side-widget">
+                <h3 class="widget-title" id="opsChecklistTitle">本期行动</h3>
+                <ul class="action-checklist" id="opsChecklist"></ul>
+            </div>
+
+            <div class="side-widget">
+                <h3 class="widget-title">待回访</h3>
+                <div class="mini-user-list" id="sidebarPriorityPeers"></div>
+            </div>
+        </div>
+    </aside>
+<!-- 窄屏底部导航（左栏隐藏时出现，与 X 手机版一致） -->
+    <nav class="mobile-bottom-nav" aria-label="页面切换">
+        <button class="bottom-tab active" data-tab="activity" type="button" aria-current="page"><svg viewBox="0 0 24 24"><path d="M8.75 21V3h2v18h-2zM18 21V8.5h2V21h-2zM4 21l.004-10h2L6 21H4zm9.248 0v-7h2v7h-2z"/></svg><span>活跃</span></button>
+        <button class="bottom-tab" data-tab="interactions" type="button"><svg viewBox="0 0 24 24"><path d="M4.5 3.88l4.43 4.14-1.36 1.46L5.5 7.55V16c0 1.1.9 2 2 2H13v2H7.5c-2.21 0-4-1.79-4-4V7.55L1.43 9.48.07 8.02 4.5 3.88zM16.5 6H11V4h5.5c2.21 0 4 1.79 4 4v8.45l2.07-1.93 1.36 1.46-4.43 4.14-4.43-4.14 1.36-1.46 2.07 1.93V8c0-1.1-.9-2-2-2z"/></svg><span>互动</span><i class="bottom-badge" id="mobileInteractBadge" hidden>0</i></button>
+        <button class="bottom-tab" data-tab="follow-audit" data-paid-entry type="button" hidden><svg viewBox="0 0 24 24"><path d="M10 4c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zM6 6c0-2.21 1.79-4 4-4s4 1.79 4 4-1.79 4-4 4-4-1.79-4-4zm13 4v3h2v-3h3V8h-3V5h-2v3h-3v2h3zM3.65 19h12.7c-.34-1.8-1.02-3.21-1.95-4.19C13.32 13.65 11.84 13 10 13s-3.32.65-4.4 1.81c-.93.98-1.61 2.39-1.95 4.19zm.49-5.56C5.63 11.85 7.65 11 10 11s4.37.85 5.86 2.44c1.48 1.58 2.37 3.8 2.63 6.46l.11 1.1H1.4l.11-1.1c.26-2.66 1.15-4.88 2.63-6.46z"/></svg><span>关注</span></button>
+        <button class="bottom-tab" data-tab="timing" type="button"><svg viewBox="0 0 24 24"><path d="M12 1.75C6.34 1.75 1.75 6.34 1.75 12S6.34 22.25 12 22.25 22.25 17.66 22.25 12 17.66 1.75 12 1.75zm0 18.5c-4.56 0-8.25-3.69-8.25-8.25S7.44 3.75 12 3.75s8.25 3.69 8.25 8.25-3.69 8.25-8.25 8.25zm.75-13h-1.5v5.69l4.28 2.57.77-1.29-3.55-2.13V7.25z"/></svg><span>内容</span></button>
+        <button class="bottom-tab" data-tab="circle" type="button"><svg viewBox="0 0 24 24"><path d="M12 2l2.9 6.26L22 9.27l-5 4.87 1.18 6.86L12 17.77 5.82 21 7 14.14 2 9.27l7.1-1.01L12 2z"/></svg><span>战报</span></button>
+        <button class="bottom-tab" data-tab="schedule" data-paid-entry type="button" hidden><svg viewBox="0 0 24 24"><path d="M7 2v2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2h-2V2h-2v2H9V2H7zm12 8H5v10h14V10zm-5.5 2v3.7l2.9 1.7-.75 1.3L12 16.5V12h1.5z"/></svg><span>定时</span><i class="bottom-badge" id="mobileScheduleBadge" hidden>0</i></button>
+    </nav>
+</div>
+
+<div id="authorPromptModal" class="author-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="authorModalTitle" hidden>
+    <div class="author-modal-card">
+        <div class="author-modal-cover has-banner" id="authorModalCover">
+            <span class="author-modal-badge" id="authorModalBadge" hidden></span>
+            <button type="button" class="author-modal-close" id="authorModalCloseBtn" aria-label="关闭弹窗" title="关闭">×</button>
+        </div>
+        <div class="author-modal-body">
+            <div class="author-profile-row">
+                <div id="authorModalAvatarSlot" data-i18n-ignore>
+                    <div class="avatar-circle xl" id="authorModalAvatar">
+                        <img src="/author-avatar.webp" alt="作者" />
+                    </div>
+                </div>
+                <div class="author-profile-tags">
+                    <span class="mini-tag blue" id="authorModalSelfTag" hidden>作者本人</span>
+                    <span class="mini-tag green" id="authorModalFollowedTag" hidden>✓ 已关注</span>
+                    <a id="authorModalHeaderLink" data-i18n-ignore class="x-outline-pill sm" href="https://x.com/i/user/2095392916734976000" target="_blank" rel="noopener noreferrer">作者主页 ↗</a>
+                </div>
+            </div>
+            <div class="author-ident-block">
+                <div class="author-name-line">
+                    <span id="authorModalDisplayName" data-i18n-ignore>Litany（李丰一）</span>
+                    <span id="authorModalVerified" hidden></span>
+                </div>
+                <div class="author-handle-line" id="authorModalHandle" data-i18n-ignore></div>
+            </div>
+            <p class="author-bio-text" id="authorModalBio" data-i18n-ignore>Java Dev &amp; AI | Studying Chinese Metaphysics(Dao·道) ䷊</p>
+            <div class="author-stats-row" id="authorModalStatsRow" hidden>
+                <span id="authorModalFollowingWrap"><strong id="authorModalFollowing">0</strong> 关注</span>
+                <span><strong id="authorModalFollowers">0</strong> 关注者</span>
+                <span><strong id="authorModalPosts">0</strong> 推文</span>
+            </div>
+            <div class="author-note-box">
+                <h2 class="author-note-title" id="authorModalTitle">你好，我是作者</h2>
+                <div class="author-note-msg" id="authorModalMessage"></div>
+            </div>
+            <div class="author-modal-actions">
+                <a id="authorModalFollowBtn" class="auth-gate-login-btn author-follow-cta" href="https://x.com/intent/follow?user_id=2095392916734976000" target="_blank" rel="noopener noreferrer">
+                    <svg viewBox="0 0 24 24" class="oauth-x-icon" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"></path></svg>
+                    <span id="authorModalFollowBtnText">关注作者 ↗</span>
+                </a>
+                <div class="author-modal-sub-actions">
+                    <a id="authorModalProfileLink" class="x-outline-pill sm" href="https://x.com/i/user/2095392916734976000" target="_blank" rel="noopener noreferrer">X 主页 ↗</a>
+                    <a id="authorModalRepoLink" class="x-outline-pill sm" href="https://github.com/litany-lty/x-community-hub" target="_blank" rel="noopener noreferrer">开源仓库 ↗</a>
+                    <button type="button" id="authorModalLaterBtn" class="x-outline-pill sm">稍后再说</button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div id="unlockGuideModal" class="author-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="unlockGuideTitle" hidden>
+    <div class="author-modal-card unlock-guide-card">
+        <div class="author-modal-cover">
+            <button type="button" class="author-modal-close" id="unlockGuideCloseBtn" aria-label="关闭弹窗" title="关闭">×</button>
+        </div>
+        <div class="unlock-guide-body">
+            <h2 class="unlock-guide-title" id="unlockGuideTitle">时间维度与刷新规则</h2>
+            <div class="unlock-status-card" id="unlockGuideStatusBox"></div>
+            <div class="unlock-focus-strip" id="unlockGuideFocusMsg" hidden></div>
+            <ul class="unlock-rule-list" id="unlockGuideRules">
+                <li><strong>24小时：</strong>默认选中，单次仅加载最近 24 小时数据。</li>
+                <li><strong>48小时 / 7天 / 30天：</strong>近 30 天内完成同步的天数达到 <strong>2 / 7 / 30 天</strong>时解锁对应周期。</li>
+                <li><strong>互动特权：</strong>与作者互动排名前 5 可直接查看全部周期。站点开启每日同步时，前 50 名中已登录且有快照的账号会自动同步最近 24 小时。</li>
+                <li><strong>刷新：</strong>每次检查服务端缓存与最近 24 小时覆盖；完整更新未满 <strong>1 小时</strong>时复用，满 1 小时后更新。有进展时自动分批补齐；失败或无进展时停止，可点击继续。</li>
+            </ul>
+            <div class="author-note-box">
+                <h3 class="author-note-title">作者说明与开源声明</h3>
+                <p class="author-note-msg" id="unlockGuideAuthorStory">我目前负债十几个、失业、每个月靠贷款交房租。确实承担不起每个月过多的API费用。现在希望通过X平台解决人生危机。也希望朋友们可以谅解。如果限制让你感到不爽，可以到git仓库看开源代码，本地部署与线上效果一致。</p>
+            </div>
+            <div class="author-modal-actions">
+                <a id="unlockGuideFollowLink" class="auth-gate-login-btn author-follow-cta" href="https://x.com/intent/follow?user_id=2095392916734976000" target="_blank" rel="noopener noreferrer">
+                    <svg viewBox="0 0 24 24" class="oauth-x-icon" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"></path></svg>
+                    <span id="unlockGuideFollowText">关注作者 ↗</span>
+                </a>
+                <div class="author-modal-sub-actions">
+                    <a id="unlockGuideRepoLink" class="x-outline-pill sm" href="https://github.com/litany-lty/x-community-hub" target="_blank" rel="noopener noreferrer">开源仓库 ↗</a>
+                    <button type="button" id="unlockGuideLaterBtn" class="x-outline-pill sm">我知道了</button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div id="confirmResendModal" class="author-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="confirmResendModalTitle" hidden>
+    <div class="author-modal-card confirm-resend-card">
+        <div class="author-modal-cover">
+            <button type="button" class="author-modal-close" id="confirmResendCloseBtn" aria-label="关闭弹窗" title="关闭">×</button>
+        </div>
+        <div class="confirm-resend-body">
+            <h2 class="confirm-resend-title" id="confirmResendModalTitle">确认补发这条推文？</h2>
+            <p class="confirm-resend-reason" id="confirmResendReason">--</p>
+            <div class="notice-strip overdue-uncertain-box" id="confirmResendUncertainBox" hidden>
+                <div id="confirmResendUncertainText">上次请求未收到回执，请先在 X 主页确认未发布后再点补发。</div>
+                <a id="confirmResendProfileLink" class="x-outline-pill sm" href="https://x.com" target="_blank" rel="noopener noreferrer">去 X 主页核对 ↗</a>
+            </div>
+            <div class="confirm-resend-meta" id="confirmResendMeta"></div>
+            <div class="confirm-resend-preview" id="confirmResendTextPreview" data-i18n-ignore></div>
+            <div class="confirm-resend-media-grid" id="confirmResendMediaPreview" hidden></div>
+            <div class="confirm-resend-actions">
+                <button type="button" class="x-outline-pill sm" id="confirmResendCancelBtn">暂不补发</button>
+                <button type="button" class="x-blue-pill sm" id="confirmResendSubmitBtn">确认补发</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div id="repostPreviewModal" class="author-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="repostPreviewTitle" hidden>
+    <div class="author-modal-card repost-preview-card">
+        <div class="repost-preview-topbar">
+            <div class="repost-preview-author-head">
+                <div id="repostPreviewSourceAvatar"></div>
+                <div class="repost-preview-author-meta">
+                    <div class="repost-preview-title-row">
+                        <span class="repost-preview-title" id="repostPreviewTitle" data-i18n-ignore>监听作者推文页</span>
+                        <span id="repostPreviewSourceVerified"></span>
+                        <span class="repost-preview-handle" id="repostPreviewSourceHandle" data-i18n-ignore></span>
+                        <span class="assistant-state muted" id="repostPreviewRuleBadge" hidden></span>
+                    </div>
+                </div>
+            </div>
+            <div class="repost-preview-head-right">
+                <a id="repostPreviewProfileLink" class="x-outline-pill sm" href="https://x.com" target="_blank" rel="noopener noreferrer" hidden>X 主页 ↗</a>
+                <button type="button" class="author-modal-close is-inline" id="repostPreviewCloseBtn" aria-label="关闭弹窗" title="关闭">×</button>
+            </div>
+        </div>
+        <div class="repost-dual-cd-bar" id="repostDualCdBar" hidden></div>
+        <div class="repost-preview-subbar" id="repostPreviewSubbar">
+            <div class="repost-preview-filter-chips" id="repostPreviewFilterBar"></div>
+            <div class="repost-preview-subbar-actions">
+                <select id="repostGenTargetSelect" class="x-select assistant-gen-select sm" aria-label="转发引用使用模型" data-i18n-ignore>
+                    <optgroup label="ChatGPT 订阅额度（PI Agent）">
+                        <option value="chatgpt|gpt-6.2-astra" selected>ChatGPT 订阅 · gpt-6.2-astra</option>
+                        <option value="chatgpt|gpt-6.2-sol">ChatGPT 订阅 · gpt-6.2-sol</option>
+                        <option value="chatgpt|gpt-6.1-terra">ChatGPT 订阅 · gpt-6.1-terra</option>
+                        <option value="chatgpt|gpt-6-luna">ChatGPT 订阅 · gpt-6-luna</option>
+                    </optgroup>
+                    <optgroup label="OpenAI API（官方）">
+                        <option value="openai|gpt-6.2-sol">OpenAI API · gpt-6.2-sol</option>
+                        <option value="openai|gpt-6.2-astra">OpenAI API · gpt-6.2-astra</option>
+                        <option value="openai|gpt-6.1-terra">OpenAI API · gpt-6.1-terra</option>
+                        <option value="openai|gpt-6.1-sol">OpenAI API · gpt-6.1-sol</option>
+                        <option value="openai|gpt-6-luna">OpenAI API · gpt-6-luna</option>
+                        <option value="openai|gpt-5.4">OpenAI API · gpt-5.4</option>
+                    </optgroup>
+                    <optgroup label="Google Gemini API">
+                        <option value="google|gemini-4-neon">Gemini API · gemini-4-neon</option>
+                        <option value="google|gemini-4-carbon">Gemini API · gemini-4-carbon</option>
+                        <option value="google|gemini-4-argon">Gemini API · gemini-4-argon</option>
+                        <option value="google|gemini-4-hydrogen">Gemini API · gemini-4-hydrogen</option>
+                    </optgroup>
+                    <optgroup label="MiniMax / DeepSeek API">
+                        <option value="minimax|MiniMax-M2.7">MiniMax API · MiniMax-M2.7</option>
+                        <option value="deepseek|deepseek-chat">DeepSeek API · deepseek-chat</option>
+                        <option value="deepseek|deepseek-reasoner">DeepSeek API · deepseek-reasoner</option>
+                    </optgroup>
+                </select>
+                <select id="repostGenEffortSelect" class="x-select assistant-effort-select sm" aria-label="转发引用推理强度" data-i18n-ignore>
+                    <option value="">默认强度</option>
+                    <option value="minimal">极速 minimal</option>
+                    <option value="low">低强度 low</option>
+                    <option value="medium" selected>中强度 medium</option>
+                    <option value="high">高强度 high</option>
+                    <option value="xhigh">极高强度 xhigh</option>
+                    <option value="none">关闭推理 none</option>
+                </select>
+                <button type="button" class="x-outline-pill sm" id="repostSaveDefaultModelBtn" title="将当前所选模型保存为自动转发引用的全局默认模型">设为默认</button>
+                <button type="button" class="x-outline-pill sm" id="repostPolishPromptToggleBtn" aria-expanded="false">二次改写提示词</button>
+                <button type="button" class="link-inline-btn" id="repostPreviewEvalRestBtn" hidden>单次判定本账号</button>
+            </div>
+            <p id="repostRewriteScope" class="section-desc" hidden>只看北京时间今天发布的纯文本原帖，热度和曝光率（浏览量 ÷ 作者粉丝数）高的优先。</p>
+        </div>
+        <div class="repost-polish-drawer" id="repostPolishPromptDrawer" hidden>
+            <div class="repost-polish-drawer-head">
+                <label class="assistant-setting-toggle"><input id="repostPolishEnabledCheck" type="checkbox" checked /><span>启用二次改写</span></label>
+                <div class="repost-polish-drawer-actions">
+                    <button type="button" class="x-outline-pill sm" id="repostResetPolishPromptBtn">恢复默认</button>
+                    <button type="button" class="x-blue-pill sm" id="repostSavePolishPromptBtn">保存提示词</button>
+                </div>
+            </div>
+            <textarea id="repostPolishPromptInput" class="repost-preview-comment" rows="4" maxlength="3000" placeholder="输入初稿生成后的二次改写提示词…" aria-label="二次改写提示词"></textarea>
+        </div>
+        <div class="repost-preview-timeline" id="repostPreviewTimelineList"></div>
+    </div>
+</div>
+
+<div id="tapInfoPopover" class="tap-info-popover" role="tooltip" hidden></div>
+<div id="copyToast" class="bottom-toast" role="status" aria-live="polite" hidden>已复制到剪贴板</div>
+<script src="/i18n-messages.js?v=20261218d"></script>
+<script src="/i18n.js?v=20261116e"></script>
+<script src="/app.js?v=20261218d"></script>
+</body>
+</html>

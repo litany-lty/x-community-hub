@@ -1,0 +1,29 @@
+target/
+.cache/
+.xops-local.properties
+*.log
+.DS_Store
+.idea/
+*.iml
+/application-local.yml
+/application-local.yaml
+/application-local.properties
+
+# Local sessions, installed builds, development tools, and secrets
+.sessions/
+/.local/
+/.serena/
+/.commandcode/
+.env
+.env.*
+!.env.example
+.token_master_key
+oauth_token_*.enc
+auth-sessions/
+*.pem
+*.key
+*.p12
+*.jks
+
+# Local reports derived from real account data
+/FREE_DATA_CROSSCHECK_*.md
